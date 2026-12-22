@@ -13,10 +13,9 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /**
- * Cliente real compatível com o formato OpenAI Chat Completions & /models
- * utilizado por Groq, Cerebras, OpenRouter, Hugging Face Router e fornecedores
- * compatíveis adicionados pelo utilizador.
- * Não inclui chaves de API nem faz chamadas diretas à API REST do Google Gemini.
+ * Cliente real compatível com OpenAI Chat Completions & /models
+ * para Groq, Cerebras, OpenRouter, Hugging Face Router e fornecedores personalizados.
+ * Devolve o catálogo COMPLETO retornado pela API (sem truncamento artificial).
  */
 class OpenAiCompatibleEngine(
     override val engineType: EngineType,
@@ -37,27 +36,111 @@ class OpenAiCompatibleEngine(
             return@withContext EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
-                message = "Chave de API não configurada para ${config.displayName}."
+                message = "Chave de API não configurada para ${config.displayName}.",
+                healthStatus = ModelHealthStatus.API_KEY_ERROR
             )
         }
         val cleanBase = sanitizeHttpsBaseUrl(config.baseUrl)
             ?: return@withContext EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
-                message = "URL base inválida para ${config.displayName}. Utilize HTTPS."
+                message = "URL base inválida para ${config.displayName}. Utilize HTTPS.",
+                healthStatus = ModelHealthStatus.INCOMPATIBLE
             )
         if (config.selectedModel.isBlank()) {
             return@withContext EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
-                message = "Selecione ou indique um modelo válido para ${config.displayName}."
+                message = "Selecione um modelo válido para ${config.displayName}.",
+                healthStatus = ModelHealthStatus.INCOMPATIBLE
             )
         }
 
+        executeChatRequest(
+            cleanBase = cleanBase,
+            config = config,
+            apiKey = apiKey,
+            modelId = config.selectedModel,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            maxTokens = 1200
+        )
+    }
+
+    override suspend fun probeModel(
+        config: EngineConfig,
+        apiKey: String,
+        modelId: String
+    ): ModelProbeResult = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext ModelProbeResult(
+                engineId = config.id,
+                modelId = modelId,
+                status = ModelHealthStatus.API_KEY_ERROR,
+                latencyMs = 0L,
+                message = "Sem API Key configurada."
+            )
+        }
+        val cleanBase = sanitizeHttpsBaseUrl(config.baseUrl)
+            ?: return@withContext ModelProbeResult(
+                engineId = config.id,
+                modelId = modelId,
+                status = ModelHealthStatus.INCOMPATIBLE,
+                latencyMs = 0L,
+                message = "URL base inválida."
+            )
+
+        if (!isLikelyTextGenerationModel(modelId)) {
+            return@withContext ModelProbeResult(
+                engineId = config.id,
+                modelId = modelId,
+                status = ModelHealthStatus.INCOMPATIBLE,
+                latencyMs = 0L,
+                message = "Modelo de áudio/imagem/embedding não compatível com planeamento textual."
+            )
+        }
+
+        when (
+            val res = executeChatRequest(
+                cleanBase = cleanBase,
+                config = config,
+                apiKey = apiKey,
+                modelId = modelId,
+                systemPrompt = "Responde apenas OK.",
+                userPrompt = "Ping",
+                maxTokens = 20
+            )
+        ) {
+            is EngineCompletionResult.Success -> ModelProbeResult(
+                engineId = config.id,
+                modelId = modelId,
+                status = ModelHealthStatus.FUNCTIONAL,
+                latencyMs = res.latencyMs,
+                message = "Respondeu em ${res.latencyMs}ms."
+            )
+            is EngineCompletionResult.Failure -> ModelProbeResult(
+                engineId = config.id,
+                modelId = modelId,
+                status = res.healthStatus,
+                latencyMs = 0L,
+                message = res.message
+            )
+        }
+    }
+
+    private fun executeChatRequest(
+        cleanBase: String,
+        config: EngineConfig,
+        apiKey: String,
+        modelId: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int
+    ): EngineCompletionResult {
         val payload = JSONObject().apply {
-            put("model", config.selectedModel)
+            put("model", modelId)
             put("temperature", 0.15)
-            put("max_tokens", 1200)
+            put("max_tokens", maxTokens)
             put(
                 "messages",
                 JSONArray().apply {
@@ -86,36 +169,37 @@ class OpenAiCompatibleEngine(
             .build()
 
         val start = System.currentTimeMillis()
-        try {
+        return try {
             httpClient.newCall(request).execute().use { response ->
                 val latency = System.currentTimeMillis() - start
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val code = response.code
-                    val isRateLimit = code == 429
-                    val isTransient = code == 429 || code == 502 || code == 503 || code == 504
                     val errDetail = parseErrorMessage(body).ifBlank { "HTTP $code" }
-                    return@withContext EngineCompletionResult.Failure(
+                    val status = classifyHttpStatus(code, errDetail)
+                    return EngineCompletionResult.Failure(
                         engineId = config.id,
                         engineName = config.displayName,
-                        message = when (code) {
-                            401, 403 -> "Chave inválida ou sem permissão ($errDetail)."
-                            404 -> "Modelo ou endpoint não encontrado ($errDetail)."
-                            429 -> "Limite de pedidos ou quota atingido ($errDetail)."
-                            else -> "Falha no motor ${config.displayName}: $errDetail"
+                        message = when (status) {
+                            ModelHealthStatus.API_KEY_ERROR -> "Chave inválida ou sem permissão ($errDetail)."
+                            ModelHealthStatus.QUOTA_EXHAUSTED -> "Quota ou limite de pedidos atingido ($errDetail)."
+                            ModelHealthStatus.INCOMPATIBLE -> "Modelo incompatível ($errDetail)."
+                            else -> "Modelo indisponível ($errDetail)."
                         },
                         httpCode = code,
-                        isRateLimitOrQuota = isRateLimit,
-                        isTransient = isTransient
+                        isRateLimitOrQuota = status == ModelHealthStatus.QUOTA_EXHAUSTED,
+                        isTransient = code == 429 || code == 502 || code == 503 || code == 504,
+                        healthStatus = status
                     )
                 }
 
                 val text = extractMessageContent(body)
                 if (text.isBlank()) {
-                    return@withContext EngineCompletionResult.Failure(
+                    return EngineCompletionResult.Failure(
                         engineId = config.id,
                         engineName = config.displayName,
-                        message = "${config.displayName} devolveu uma resposta vazia."
+                        message = "${config.displayName} devolveu uma resposta vazia.",
+                        healthStatus = ModelHealthStatus.UNAVAILABLE
                     )
                 }
 
@@ -123,23 +207,25 @@ class OpenAiCompatibleEngine(
                     rawText = text,
                     engineId = config.id,
                     engineName = config.displayName,
-                    modelUsed = config.selectedModel,
+                    modelUsed = modelId,
                     latencyMs = latency
                 )
             }
-        } catch (e: SocketTimeoutException) {
+        } catch (_: SocketTimeoutException) {
             EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
                 message = "Tempo limite excedido ao contactar ${config.displayName}.",
-                isTransient = true
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
             )
         } catch (e: IOException) {
             EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
                 message = "Erro de rede ao contactar ${config.displayName}: ${e.localizedMessage ?: "sem ligação"}",
-                isTransient = true
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
             )
         }
     }
@@ -158,51 +244,35 @@ class OpenAiCompatibleEngine(
         val cleanBase = sanitizeHttpsBaseUrl(config.baseUrl)
             ?: return@withContext EngineTestResult(
                 success = false,
-                message = "URL base inválida. Utilize HTTPS (ex: https://api.groq.com/openai/v1).",
+                message = "URL base inválida. Utilize HTTPS.",
                 latencyMs = 0L
             )
 
         val start = System.currentTimeMillis()
-        try {
-            val models = listModels(config, apiKey)
-            val latency = System.currentTimeMillis() - start
-            if (models.isNotEmpty()) {
-                return@withContext EngineTestResult(
-                    success = true,
-                    message = "Ligação confirmada (${models.size} modelos disponíveis).",
-                    latencyMs = latency,
-                    discoveredModels = models
-                )
-            }
-        } catch (_: Exception) {
-            // Alguns fornecedores compatíveis podem não expor /models — tentar ping curto.
+        val catalog = discoverCatalog(config, apiKey)
+        val latency = System.currentTimeMillis() - start
+        if (catalog.isNotEmpty()) {
+            val compatCount = catalog.count { it.supportsGeneration }
+            return@withContext EngineTestResult(
+                success = true,
+                message = "Ligação confirmada (${catalog.size} modelos no catálogo, $compatCount compatíveis).",
+                latencyMs = latency,
+                discoveredModels = catalog.map { it.modelId }
+            )
         }
 
-        val probe = complete(
-            config = config,
-            apiKey = apiKey,
-            systemPrompt = "Responda apenas com OK.",
-            userPrompt = "Teste de ligação."
+        val probe = probeModel(config, apiKey, config.selectedModel)
+        EngineTestResult(
+            success = probe.status == ModelHealthStatus.FUNCTIONAL,
+            message = probe.message,
+            latencyMs = probe.latencyMs
         )
-        val latency = System.currentTimeMillis() - start
-        when (probe) {
-            is EngineCompletionResult.Success -> EngineTestResult(
-                success = true,
-                message = "Ligação confirmada via modelo ${probe.modelUsed}.",
-                latencyMs = latency
-            )
-            is EngineCompletionResult.Failure -> EngineTestResult(
-                success = false,
-                message = probe.message,
-                latencyMs = latency
-            )
-        }
     }
 
-    override suspend fun listModels(
+    override suspend fun discoverCatalog(
         config: EngineConfig,
         apiKey: String
-    ): List<String> = withContext(Dispatchers.IO) {
+    ): List<DiscoveredModel> = withContext(Dispatchers.IO) {
         val cleanBase = sanitizeHttpsBaseUrl(config.baseUrl) ?: return@withContext emptyList()
         if (apiKey.isBlank()) return@withContext emptyList()
         val request = Request.Builder()
@@ -210,10 +280,55 @@ class OpenAiCompatibleEngine(
             .addHeader("Authorization", "Bearer $apiKey")
             .get()
             .build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@withContext emptyList()
-            val body = response.body?.string().orEmpty()
-            parseModelsList(body)
+        return@withContext try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext emptyList()
+                val body = response.body?.string().orEmpty()
+                parseCatalog(body)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    internal fun parseCatalog(jsonBody: String): List<DiscoveredModel> {
+        val root = JSONObject(jsonBody)
+        val data = root.optJSONArray("data") ?: return emptyList()
+        val seen = LinkedHashMap<String, DiscoveredModel>()
+        for (i in 0 until data.length()) {
+            val obj = data.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").trim()
+            if (id.isNotEmpty()) {
+                val arch = obj.optJSONObject("architecture")
+                val modality = arch?.optString("modality", "").orEmpty().lowercase()
+                val compatible = isLikelyTextGenerationModel(id) &&
+                    (modality.isBlank() || modality.contains("->text"))
+                seen[id] = DiscoveredModel(modelId = id, supportsGeneration = compatible)
+            }
+        }
+        return seen.values.sortedWith(
+            compareByDescending<DiscoveredModel> { it.supportsGeneration }.thenBy { it.modelId }
+        )
+    }
+
+    private fun isLikelyTextGenerationModel(modelId: String): Boolean {
+        val lower = modelId.lowercase()
+        val blocked = listOf(
+            "whisper", "tts", "embed", "rerank", "dall-e", "stable-diffusion",
+            "flux", "guard", "moderation", "audio-only", "speech"
+        )
+        return blocked.none { lower.contains(it) }
+    }
+
+    private fun classifyHttpStatus(code: Int, detail: String): ModelHealthStatus {
+        val lower = detail.lowercase()
+        return when {
+            code == 401 || code == 403 -> ModelHealthStatus.API_KEY_ERROR
+            code == 429 || lower.contains("quota") || lower.contains("rate limit") || lower.contains("insufficient_quota") ->
+                ModelHealthStatus.QUOTA_EXHAUSTED
+            code == 400 || lower.contains("not a chat model") || lower.contains("unsupported") ->
+                ModelHealthStatus.INCOMPATIBLE
+            else -> ModelHealthStatus.UNAVAILABLE
         }
     }
 
@@ -225,17 +340,6 @@ class OpenAiCompatibleEngine(
         return message.optString("content", "").trim()
     }
 
-    private fun parseModelsList(jsonBody: String): List<String> {
-        val root = JSONObject(jsonBody)
-        val data = root.optJSONArray("data") ?: return emptyList()
-        val models = mutableListOf<String>()
-        for (i in 0 until data.length()) {
-            val id = data.optJSONObject(i)?.optString("id", "").orEmpty().trim()
-            if (id.isNotEmpty()) models.add(id)
-        }
-        return models.distinct().sorted().take(80)
-    }
-
     private fun parseErrorMessage(body: String): String {
         if (body.isBlank()) return ""
         return try {
@@ -243,7 +347,7 @@ class OpenAiCompatibleEngine(
             val errObj = root.optJSONObject("error")
             errObj?.optString("message", "").orEmpty()
                 .ifBlank { root.optString("message", "") }
-                .take(140)
+                .take(150)
         } catch (_: Exception) {
             body.take(100)
         }

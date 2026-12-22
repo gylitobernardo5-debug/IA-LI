@@ -5,7 +5,9 @@ import com.example.iaii.engines.EngineCompletionResult
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.EngineRegistry
 import com.example.iaii.engines.EngineTestResult
-import com.example.iaii.engines.EngineType
+import com.example.iaii.engines.ModelCatalogItem
+import com.example.iaii.engines.ModelHealthStatus
+import com.example.iaii.engines.ModelProbeResult
 import com.example.iaii.execution.ActionPlan
 import com.example.iaii.execution.ActionPlanParser
 import com.example.iaii.execution.ChatTurn
@@ -13,6 +15,8 @@ import com.example.iaii.execution.PlanParseResult
 import com.example.iaii.storage.ErrorLogDao
 import com.example.iaii.storage.ErrorLogEntity
 import com.example.iaii.storage.PreferencesRepository
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 interface AiRepository {
     suspend fun planCommand(
@@ -23,6 +27,12 @@ interface AiRepository {
     ): AiPlanOutcome
 
     suspend fun testEngine(engineId: String): EngineTestResult
+    suspend fun refreshCatalog(engineId: String): EngineTestResult
+    suspend fun testSingleModel(engineId: String, modelId: String): ModelProbeResult
+    suspend fun testAllModels(
+        engineId: String,
+        onProgress: (tested: Int, total: Int, currentModel: String) -> Unit
+    ): String
 }
 
 sealed interface AiPlanOutcome {
@@ -38,9 +48,16 @@ sealed interface AiPlanOutcome {
     ) : AiPlanOutcome
 }
 
+data class RoutingCandidate(
+    val config: EngineConfig,
+    val modelId: String,
+    val verifiedFunctional: Boolean,
+    val latencyMs: Long
+)
+
 /**
- * Orquestra múltiplos motores de IA com seleção manual ou automática,
- * gestão de cooldown por quota/429, registo de erros e fallback seguro.
+ * Orquestra múltiplos motores de IA e seleção inteligente automática de modelos
+ * efetivamente FUNCIONAIS (evita modelos indisponíveis, incompatíveis ou em quota esgotada).
  */
 class AiOrchestrator(
     private val engineRegistry: EngineRegistry,
@@ -59,8 +76,13 @@ class AiOrchestrator(
         val allConfigs = engineRegistry.getAllConfigs()
         val now = System.currentTimeMillis()
 
-        val candidates = selectOrderedCandidates(
+        val catalogByEngine = allConfigs.associate { cfg ->
+            cfg.id to engineRegistry.getCatalogForEngine(cfg.id)
+        }
+
+        val candidates = buildRoutingCandidates(
             configs = allConfigs,
+            catalogByEngine = catalogByEngine,
             autoSelect = settings.autoSelectEngine,
             manualEngineId = settings.manualEngineId,
             autoFallback = settings.autoFallbackEnabled,
@@ -69,8 +91,8 @@ class AiOrchestrator(
 
         if (candidates.isEmpty()) {
             return AiPlanOutcome.AllFailed(
-                message = "Nenhum motor de IA está configurado e ativo. Adicione uma chave em Motores (Groq, Cerebras, OpenRouter, Hugging Face ou personalizado).",
-                attemptLog = listOf("Nenhum motor elegível disponível.")
+                message = "Nenhum motor ou modelo configurado e disponível. Adicione uma API Key em Motores e teste o catálogo.",
+                attemptLog = listOf("Sem candidatos elegíveis.")
             )
         }
 
@@ -84,16 +106,13 @@ class AiOrchestrator(
         val attempts = mutableListOf<String>()
         var lastError = "Falha desconhecida ao contactar motores de IA."
 
-        for ((index, config) in candidates.withIndex()) {
+        for ((index, candidate) in candidates.withIndex()) {
+            val config = candidate.config.copy(selectedModel = candidate.modelId)
             val provider = engineRegistry.providerFor(config.type)
-            val apiKey = if (config.type.requiresUserKey) {
-                engineRegistry.getApiKey(config.id)
-            } else {
-                ""
-            }
+            val apiKey = if (config.type.requiresUserKey) engineRegistry.getApiKey(config.id) else ""
 
             if (config.type.requiresUserKey && apiKey.isBlank()) {
-                attempts.add("${config.displayName}: sem chave configurada")
+                attempts.add("${config.displayName}: sem chave")
                 continue
             }
 
@@ -102,20 +121,27 @@ class AiOrchestrator(
                     when (val parsed = ActionPlanParser.parse(result.rawText)) {
                         is PlanParseResult.Valid -> {
                             engineRegistry.updateConfig(
-                                config.copy(
-                                    lastStatus = if (result.isPlaceholder) "Requer Firebase" else "Operacional",
+                                candidate.config.copy(
+                                    selectedModel = result.modelUsed,
+                                    lastStatus = "Operacional",
                                     lastLatencyMs = result.latencyMs,
                                     lastCheckedMs = now,
                                     cooldownUntilMs = 0L
                                 )
                             )
+                            engineRegistry.updateModelHealth(
+                                engineId = config.id,
+                                modelId = result.modelUsed,
+                                status = ModelHealthStatus.FUNCTIONAL,
+                                latencyMs = result.latencyMs,
+                                errorMessage = "",
+                                cooldownUntilMs = 0L
+                            )
                             val enriched = parsed.plan.copy(
                                 engineName = result.engineName,
-                                modelUsed = result.modelUsed,
-                                isPlaceholder = result.isPlaceholder,
-                                notice = result.notice
+                                modelUsed = result.modelUsed
                             )
-                            attempts.add("${config.displayName}: OK (${result.latencyMs}ms)")
+                            attempts.add("${config.displayName}/${result.modelUsed}: OK (${result.latencyMs}ms)")
                             return AiPlanOutcome.Success(
                                 plan = enriched,
                                 fallbackUsed = index > 0,
@@ -123,91 +149,278 @@ class AiOrchestrator(
                             )
                         }
                         is PlanParseResult.Invalid -> {
-                            lastError = "${config.displayName}: ${parsed.reason}"
+                            lastError = "${config.displayName}/${config.selectedModel}: ${parsed.reason}"
                             attempts.add(lastError)
                             logError("AI/${config.id}", lastError, "INVALID_SCHEMA")
                         }
                     }
                 }
                 is EngineCompletionResult.Failure -> {
-                    lastError = "${config.displayName}: ${result.message}"
+                    lastError = "${config.displayName}/${config.selectedModel}: ${result.message}"
                     attempts.add(lastError)
-                    val cooldown = if (result.isRateLimitOrQuota) now + RATE_LIMIT_COOLDOWN_MS else config.cooldownUntilMs
+                    val cooldown = if (result.healthStatus == ModelHealthStatus.QUOTA_EXHAUSTED) {
+                        now + RATE_LIMIT_COOLDOWN_MS
+                    } else if (result.healthStatus == ModelHealthStatus.UNAVAILABLE) {
+                        now + UNAVAILABLE_COOLDOWN_MS
+                    } else {
+                        0L
+                    }
+                    engineRegistry.updateModelHealth(
+                        engineId = config.id,
+                        modelId = config.selectedModel,
+                        status = result.healthStatus,
+                        latencyMs = 0L,
+                        errorMessage = result.message,
+                        cooldownUntilMs = cooldown
+                    )
                     engineRegistry.updateConfig(
-                        config.copy(
-                            lastStatus = if (result.isRateLimitOrQuota) "Limite atingido" else "Erro (${result.httpCode})",
+                        candidate.config.copy(
+                            lastStatus = result.healthStatus.labelPt,
                             lastCheckedMs = now,
-                            cooldownUntilMs = cooldown
+                            cooldownUntilMs = if (result.healthStatus == ModelHealthStatus.API_KEY_ERROR) 0L else cooldown
                         )
                     )
-                    logError("AI/${config.id}", result.message, if (result.httpCode > 0) "HTTP_${result.httpCode}" else "ENGINE_ERROR")
+                    logError(
+                        "AI/${config.id}",
+                        "${config.selectedModel}: ${result.message}",
+                        if (result.httpCode > 0) "HTTP_${result.httpCode}" else result.healthStatus.name
+                    )
                 }
             }
         }
 
         return AiPlanOutcome.AllFailed(
-            message = "Todos os motores falharam. Último erro: $lastError",
+            message = "Todos os modelos tentados falharam. Último erro: $lastError",
             attemptLog = attempts
         )
     }
 
     override suspend fun testEngine(engineId: String): EngineTestResult {
+        return refreshCatalog(engineId)
+    }
+
+    override suspend fun refreshCatalog(engineId: String): EngineTestResult {
         engineRegistry.ensureDefaultsSeeded()
         val config = engineRegistry.getAllConfigs().firstOrNull { it.id == engineId }
             ?: return EngineTestResult(false, "Motor não encontrado.", 0L)
         val provider = engineRegistry.providerFor(config.type)
         val apiKey = if (config.type.requiresUserKey) engineRegistry.getApiKey(engineId) else ""
-        val result = provider.testConnection(config, apiKey)
-        val mergedModels = if (result.discoveredModels.isNotEmpty()) {
-            result.discoveredModels
-        } else {
-            config.availableModels
+        if (apiKey.isBlank()) {
+            return EngineTestResult(false, "Introduza e guarde a API Key antes de consultar modelos.", 0L)
         }
-        val selectedModel = if (config.selectedModel.isBlank() && mergedModels.isNotEmpty()) {
-            mergedModels.first()
-        } else {
-            config.selectedModel
+
+        val start = System.currentTimeMillis()
+        val discovered = provider.discoverCatalog(config, apiKey)
+        val latency = System.currentTimeMillis() - start
+        if (discovered.isNotEmpty()) {
+            engineRegistry.saveDiscoveredModels(engineId, discovered)
+            val compatibleCount = discovered.count { it.supportsGeneration }
+            val nextSelected = if (config.selectedModel.isBlank() ||
+                discovered.none { it.modelId == config.selectedModel }
+            ) {
+                discovered.firstOrNull { it.supportsGeneration }?.modelId ?: discovered.first().modelId
+            } else {
+                config.selectedModel
+            }
+            engineRegistry.updateConfig(
+                config.copy(
+                    selectedModel = nextSelected,
+                    availableModels = discovered.map { it.modelId },
+                    lastStatus = "Catálogo carregado (${discovered.size})",
+                    lastLatencyMs = latency,
+                    lastCheckedMs = System.currentTimeMillis()
+                )
+            )
+            return EngineTestResult(
+                success = true,
+                message = "${config.displayName}: ${discovered.size} modelos encontrados ($compatibleCount compatíveis).",
+                latencyMs = latency,
+                discoveredModels = discovered.map { it.modelId }
+            )
         }
+
+        val fallbackTest = provider.testConnection(config, apiKey)
         engineRegistry.updateConfig(
             config.copy(
-                selectedModel = selectedModel,
-                availableModels = mergedModels,
-                lastStatus = if (result.success) "Operacional" else "Falha no teste",
-                lastLatencyMs = result.latencyMs,
-                lastCheckedMs = System.currentTimeMillis(),
-                cooldownUntilMs = if (result.success) 0L else config.cooldownUntilMs
+                lastStatus = if (fallbackTest.success) "Operacional" else "Falha no catálogo",
+                lastLatencyMs = fallbackTest.latencyMs,
+                lastCheckedMs = System.currentTimeMillis()
             )
         )
-        if (!result.success) {
-            logError("EngineTest/$engineId", result.message, "TEST_FAIL")
+        if (!fallbackTest.success) {
+            logError("Catalog/$engineId", fallbackTest.message, "CATALOG_FAIL")
+        }
+        return fallbackTest
+    }
+
+    override suspend fun testSingleModel(engineId: String, modelId: String): ModelProbeResult {
+        val config = engineRegistry.getAllConfigs().firstOrNull { it.id == engineId }
+            ?: return ModelProbeResult(engineId, modelId, ModelHealthStatus.UNAVAILABLE, 0L, "Motor não encontrado.")
+        val provider = engineRegistry.providerFor(config.type)
+        val apiKey = engineRegistry.getApiKey(engineId)
+        engineRegistry.updateModelHealth(engineId, modelId, ModelHealthStatus.TESTING, 0L)
+
+        val result = provider.probeModel(config, apiKey, modelId)
+        val now = System.currentTimeMillis()
+        val cooldown = when (result.status) {
+            ModelHealthStatus.QUOTA_EXHAUSTED -> now + RATE_LIMIT_COOLDOWN_MS
+            ModelHealthStatus.UNAVAILABLE -> now + UNAVAILABLE_COOLDOWN_MS
+            else -> 0L
+        }
+        engineRegistry.updateModelHealth(
+            engineId = engineId,
+            modelId = modelId,
+            status = result.status,
+            latencyMs = result.latencyMs,
+            errorMessage = result.message,
+            cooldownUntilMs = cooldown
+        )
+        if (result.status == ModelHealthStatus.FUNCTIONAL) {
+            engineRegistry.updateConfig(
+                config.copy(
+                    lastStatus = "Operacional",
+                    lastLatencyMs = result.latencyMs,
+                    lastCheckedMs = now
+                )
+            )
         }
         return result
     }
 
-    internal fun selectOrderedCandidates(
+    override suspend fun testAllModels(
+        engineId: String,
+        onProgress: (tested: Int, total: Int, currentModel: String) -> Unit
+    ): String {
+        var catalog = engineRegistry.getCatalogForEngine(engineId)
+        if (catalog.isEmpty()) {
+            val refresh = refreshCatalog(engineId)
+            if (!refresh.success) return refresh.message
+            catalog = engineRegistry.getCatalogForEngine(engineId)
+        }
+        if (catalog.isEmpty()) {
+            return "Nenhum modelo encontrado para testar."
+        }
+
+        val candidates = catalog.filter { it.supportsGeneration }
+        val total = candidates.size
+        var functionalCount = 0
+        var quotaCount = 0
+        var authErrors = 0
+        var firstFunctional: String? = null
+
+        for ((index, item) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            onProgress(index + 1, total, item.modelId)
+            val probe = testSingleModel(engineId, item.modelId)
+            when (probe.status) {
+                ModelHealthStatus.FUNCTIONAL -> {
+                    functionalCount++
+                    if (firstFunctional == null) firstFunctional = item.modelId
+                }
+                ModelHealthStatus.QUOTA_EXHAUSTED -> quotaCount++
+                ModelHealthStatus.API_KEY_ERROR -> {
+                    authErrors++
+                    // Se a própria API key for inválida, interromper imediatamente para poupar pedidos
+                    break
+                }
+                else -> Unit
+            }
+        }
+
+        if (firstFunctional != null) {
+            val config = engineRegistry.getAllConfigs().firstOrNull { it.id == engineId }
+            if (config != null) {
+                engineRegistry.updateConfig(
+                    config.copy(
+                        selectedModel = firstFunctional,
+                        lastStatus = "$functionalCount funcional(is) de $total",
+                        lastCheckedMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+
+        return if (authErrors > 0) {
+            "Teste interrompido: erro de API Key detetado."
+        } else {
+            "Concluído: $functionalCount funcional(is), $quotaCount em quota esgotada, ${total - functionalCount - quotaCount} indisponíveis/incompatíveis."
+        }
+    }
+
+    internal fun buildRoutingCandidates(
         configs: List<EngineConfig>,
+        catalogByEngine: Map<String, List<ModelCatalogItem>>,
         autoSelect: Boolean,
         manualEngineId: String,
         autoFallback: Boolean,
         nowMs: Long
-    ): List<EngineConfig> {
-        val enabled = configs.filter { it.enabled }
-        val configuredReal = enabled.filter {
-            (!it.type.requiresUserKey || it.hasApiKey) && it.cooldownUntilMs <= nowMs
-        }.sortedBy { it.priority }
+    ): List<RoutingCandidate> {
+        val enabled = configs.filter { it.enabled && (!it.type.requiresUserKey || it.hasApiKey) }
+        val result = mutableListOf<RoutingCandidate>()
 
-        val ordered = if (!autoSelect) {
-            val manual = enabled.firstOrNull { it.id == manualEngineId }
-            buildList {
-                if (manual != null) add(manual)
-                if (autoFallback) {
-                    addAll(configuredReal.filter { it.id != manualEngineId })
+        fun appendEngineCandidates(cfg: EngineConfig, includePrimaryFirst: Boolean) {
+            val catalog = catalogByEngine[cfg.id].orEmpty()
+            val functional = catalog
+                .filter { it.status == ModelHealthStatus.FUNCTIONAL && it.cooldownUntilMs <= nowMs }
+                .sortedBy { if (it.latencyMs > 0) it.latencyMs else Long.MAX_VALUE }
+            val reeval = catalog
+                .filter {
+                    it.supportsGeneration &&
+                        it.status in setOf(ModelHealthStatus.UNKNOWN, ModelHealthStatus.QUOTA_EXHAUSTED, ModelHealthStatus.UNAVAILABLE) &&
+                        it.cooldownUntilMs <= nowMs
+                }
+
+            if (includePrimaryFirst && cfg.selectedModel.isNotBlank()) {
+                val primaryMeta = catalog.firstOrNull { it.modelId == cfg.selectedModel }
+                val primaryBlocked = primaryMeta != null &&
+                    (primaryMeta.status == ModelHealthStatus.API_KEY_ERROR ||
+                        primaryMeta.status == ModelHealthStatus.INCOMPATIBLE ||
+                        primaryMeta.cooldownUntilMs > nowMs)
+                if (!primaryBlocked) {
+                    result.add(
+                        RoutingCandidate(
+                            config = cfg,
+                            modelId = cfg.selectedModel,
+                            verifiedFunctional = primaryMeta?.status == ModelHealthStatus.FUNCTIONAL,
+                            latencyMs = primaryMeta?.latencyMs ?: 0L
+                        )
+                    )
                 }
             }
-        } else {
-            configuredReal
+
+            functional.forEach { item ->
+                result.add(RoutingCandidate(cfg, item.modelId, verifiedFunctional = true, latencyMs = item.latencyMs))
+            }
+            reeval.take(3).forEach { item ->
+                result.add(RoutingCandidate(cfg, item.modelId, verifiedFunctional = false, latencyMs = item.latencyMs))
+            }
+            if (catalog.isEmpty() && cfg.selectedModel.isNotBlank()) {
+                result.add(RoutingCandidate(cfg, cfg.selectedModel, verifiedFunctional = false, latencyMs = 0L))
+            }
         }
-        return ordered.distinctBy { it.id }
+
+        if (!autoSelect) {
+            val manual = enabled.firstOrNull { it.id == manualEngineId }
+            if (manual != null) appendEngineCandidates(manual, includePrimaryFirst = true)
+            if (autoFallback) {
+                enabled.filter { it.id != manualEngineId }
+                    .sortedBy { it.priority }
+                    .forEach { appendEngineCandidates(it, includePrimaryFirst = false) }
+            }
+        } else {
+            // Prioridade 1: modelos efetivamente testados e FUNCIONAIS (menor latência primeiro)
+            val allFunctional = enabled.flatMap { cfg ->
+                catalogByEngine[cfg.id].orEmpty()
+                    .filter { it.status == ModelHealthStatus.FUNCTIONAL && it.cooldownUntilMs <= nowMs }
+                    .map { RoutingCandidate(cfg, it.modelId, verifiedFunctional = true, latencyMs = it.latencyMs) }
+            }.sortedWith(compareBy<RoutingCandidate> { if (it.latencyMs > 0) it.latencyMs else Long.MAX_VALUE }.thenBy { it.config.priority })
+            result.addAll(allFunctional)
+
+            // Prioridade 2: reavaliar / modelos selecionados sem erro grave
+            enabled.sortedBy { it.priority }.forEach { appendEngineCandidates(it, includePrimaryFirst = true) }
+        }
+
+        return result.distinctBy { "${it.config.id}::${it.modelId}" }
     }
 
     private suspend fun logError(module: String, message: String, code: String) {
@@ -223,5 +436,6 @@ class AiOrchestrator(
 
     companion object {
         const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+        const val UNAVAILABLE_COOLDOWN_MS = 30_000L
     }
 }

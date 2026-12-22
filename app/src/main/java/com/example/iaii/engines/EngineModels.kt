@@ -44,6 +44,40 @@ enum class EngineType(
     )
 }
 
+enum class ModelHealthStatus(val labelPt: String) {
+    UNKNOWN("NÃO TESTADO"),
+    TESTING("A TESTAR"),
+    FUNCTIONAL("FUNCIONAL"),
+    UNAVAILABLE("INDISPONÍVEL"),
+    API_KEY_ERROR("ERRO DE API KEY"),
+    QUOTA_EXHAUSTED("QUOTA ESGOTADA"),
+    INCOMPATIBLE("MODELO INCOMPATÍVEL")
+}
+
+data class DiscoveredModel(
+    val modelId: String,
+    val supportsGeneration: Boolean = true
+)
+
+data class ModelCatalogItem(
+    val engineId: String,
+    val modelId: String,
+    val status: ModelHealthStatus = ModelHealthStatus.UNKNOWN,
+    val latencyMs: Long = 0L,
+    val errorMessage: String = "",
+    val lastTestedMs: Long = 0L,
+    val supportsGeneration: Boolean = true,
+    val cooldownUntilMs: Long = 0L
+)
+
+data class ModelProbeResult(
+    val engineId: String,
+    val modelId: String,
+    val status: ModelHealthStatus,
+    val latencyMs: Long,
+    val message: String
+)
+
 data class EngineConfig(
     val id: String,
     val displayName: String,
@@ -78,7 +112,8 @@ sealed interface EngineCompletionResult {
         val message: String,
         val httpCode: Int = 0,
         val isRateLimitOrQuota: Boolean = false,
-        val isTransient: Boolean = false
+        val isTransient: Boolean = false,
+        val healthStatus: ModelHealthStatus = ModelHealthStatus.UNAVAILABLE
     ) : EngineCompletionResult
 }
 
@@ -91,6 +126,7 @@ data class EngineTestResult(
 
 interface AiEngineProvider {
     val engineType: EngineType
+
     suspend fun complete(
         config: EngineConfig,
         apiKey: String,
@@ -106,5 +142,16 @@ interface AiEngineProvider {
     suspend fun listModels(
         config: EngineConfig,
         apiKey: String
-    ): List<String>
+    ): List<String> = discoverCatalog(config, apiKey).map { it.modelId }
+
+    suspend fun discoverCatalog(
+        config: EngineConfig,
+        apiKey: String
+    ): List<DiscoveredModel>
+
+    suspend fun probeModel(
+        config: EngineConfig,
+        apiKey: String,
+        modelId: String
+    ): ModelProbeResult
 }

@@ -13,13 +13,19 @@ import com.example.iaii.diagnostics.DeviceCompatibilityInfo
 import com.example.iaii.diagnostics.DiagnosticItem
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.EngineTestResult
+import com.example.iaii.engines.ModelCatalogItem
 import com.example.iaii.execution.AssistantSnapshotUi
 import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.settings.FloatingOverlayService
 import com.example.iaii.storage.CommandLogEntity
 import com.example.iaii.storage.ErrorLogEntity
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.VoiceApiTester
+import com.example.iaii.voice.VoiceConnectionResult
 import com.example.iaii.voice.VoiceEvent
+import com.example.iaii.voice.VoiceProviderPreset
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +42,13 @@ enum class AppDestination(val route: String) {
     SETTINGS("settings")
 }
 
+data class BatchModelTestProgress(
+    val engineId: String,
+    val tested: Int,
+    val total: Int,
+    val currentModel: String
+)
+
 class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _currentDestination = MutableStateFlow(AppDestination.ASSISTANT)
@@ -50,6 +63,10 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     val engines: StateFlow<List<EngineConfig>> = container.engineRegistry.observeConfigs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val modelCatalog: StateFlow<Map<String, List<ModelCatalogItem>>> =
+        container.engineRegistry.observeModelCatalog()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val installedApps: StateFlow<List<InstalledApp>> = container.appDiscoveryManager.observeApps()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -67,6 +84,23 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _testingEngineId = MutableStateFlow<String?>(null)
     val testingEngineId: StateFlow<String?> = _testingEngineId.asStateFlow()
+
+    private val _testingSingleModelKey = MutableStateFlow<String?>(null)
+    val testingSingleModelKey: StateFlow<String?> = _testingSingleModelKey.asStateFlow()
+
+    private val _batchTestProgress = MutableStateFlow<BatchModelTestProgress?>(null)
+    val batchTestProgress: StateFlow<BatchModelTestProgress?> = _batchTestProgress.asStateFlow()
+
+    private var batchTestJob: Job? = null
+
+    private val _voiceEngineFeedback = MutableStateFlow<String?>(null)
+    val voiceEngineFeedback: StateFlow<String?> = _voiceEngineFeedback.asStateFlow()
+
+    private val _testingVoiceEngine = MutableStateFlow(false)
+    val testingVoiceEngine: StateFlow<Boolean> = _testingVoiceEngine.asStateFlow()
+
+    private val _voiceKeyMasked = MutableStateFlow(loadVoiceMaskedKey())
+    val voiceKeyMasked: StateFlow<String> = _voiceKeyMasked.asStateFlow()
 
     private val _appSearchQuery = MutableStateFlow("")
     val appSearchQuery: StateFlow<String> = _appSearchQuery.asStateFlow()
@@ -98,17 +132,40 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         _diagnosticsTick.value++
     }
 
+    // --- Voz e comandos ---
+
     fun startOrCancelVoice() {
         val current = container.commandQueue.state.value
         val voice = voiceEvent.value
-        if (voice is VoiceEvent.Listening || voice is VoiceEvent.Partial) {
+        if (container.voiceRecognizerManager.isSessionActive() ||
+            voice is VoiceEvent.Listening ||
+            voice is VoiceEvent.Partial
+        ) {
             container.voiceRecognizerManager.stop()
             container.executionCoordinator.setListeningState(false)
-        } else if (current.name in setOf("PLANNING", "EXECUTING", "VERIFYING", "RECOVERING")) {
+        } else if (current.name in setOf("PLANNING", "EXECUTING", "VERIFYING", "RECOVERING") &&
+            !assistantUi.value.isContinuousLoopActive
+        ) {
             container.executionCoordinator.cancelCurrent()
         } else {
             _engineFeedback.value = null
-            container.voiceRecognizerManager.startListening(settings.value.languageTag)
+            container.voiceRecognizerManager.startListening(
+                languageTag = settings.value.languageTag,
+                silenceTimeoutMs = settings.value.voiceSilenceTimeoutMs
+            )
+        }
+    }
+
+    fun finishVoiceManually() {
+        container.voiceRecognizerManager.finishManually()
+    }
+
+    fun repeatLastVoiceCommand() {
+        if (!container.voiceRecognizerManager.repeatLast()) {
+            val last = assistantUi.value.lastTranscript.trim()
+            if (last.isNotEmpty()) {
+                container.executionCoordinator.submitCommand(last)
+            }
         }
     }
 
@@ -137,7 +194,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         return PrivacySanitizer.sanitizeSnapshot(snapshot).toCompactTextSummary()
     }
 
-    // --- Motores de IA ---
+    // --- Motores de IA e catálogo completo ---
 
     fun setAutoSelectEngine(enabled: Boolean) {
         container.preferencesRepository.update { it.copy(autoSelectEngine = enabled) }
@@ -162,34 +219,82 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     fun updateEngineModel(config: EngineConfig, model: String) {
         viewModelScope.launch {
             container.engineRegistry.updateConfig(config.copy(selectedModel = model.trim()))
-            _engineFeedback.value = "Modelo atualizado para ${config.displayName}."
+            _engineFeedback.value = "Modelo selecionado para ${config.displayName}: ${model.trim()}."
+        }
+    }
+
+    fun selectEngineModel(engineId: String, modelId: String) {
+        val cfg = engines.value.firstOrNull { it.id == engineId } ?: return
+        viewModelScope.launch {
+            container.engineRegistry.updateConfig(cfg.copy(selectedModel = modelId.trim()))
+            _engineFeedback.value = "Modelo ativo em ${cfg.displayName}: $modelId."
         }
     }
 
     fun saveEngineApiKey(config: EngineConfig, apiKey: String) {
         viewModelScope.launch {
             container.engineRegistry.saveApiKey(config.id, apiKey)
-            val status = if (apiKey.isBlank()) "Sem chave" else "Não testado"
+            val status = if (apiKey.isBlank()) "Sem chave" else "A descobrir modelos..."
             container.engineRegistry.updateConfig(
                 config.copy(lastStatus = status, cooldownUntilMs = 0L)
             )
-            _engineFeedback.value = if (apiKey.isBlank()) {
-                "Chave removida de ${config.displayName}."
+            if (apiKey.isBlank()) {
+                _engineFeedback.value = "Chave removida de ${config.displayName}."
+                refreshDiagnostics()
             } else {
-                "Chave guardada de forma encriptada para ${config.displayName}."
+                _engineFeedback.value = "Chave guardada de forma encriptada para ${config.displayName}. A consultar catálogo..."
+                refreshEngineCatalog(config.id)
             }
+        }
+    }
+
+    fun refreshEngineCatalog(engineId: String) {
+        viewModelScope.launch {
+            _testingEngineId.value = engineId
+            val result: EngineTestResult = container.aiOrchestrator.refreshCatalog(engineId)
+            _engineFeedback.value = result.message
+            _testingEngineId.value = null
             refreshDiagnostics()
         }
     }
 
     fun testEngine(engineId: String) {
+        refreshEngineCatalog(engineId)
+    }
+
+    fun testSingleModel(engineId: String, modelId: String) {
+        val key = "$engineId::$modelId"
         viewModelScope.launch {
-            _testingEngineId.value = engineId
-            val result: EngineTestResult = container.aiOrchestrator.testEngine(engineId)
-            _engineFeedback.value = result.message
-            _testingEngineId.value = null
+            _testingSingleModelKey.value = key
+            val result = container.aiOrchestrator.testSingleModel(engineId, modelId)
+            _engineFeedback.value = "${modelId.substringAfterLast('/')}: ${result.status.labelPt} (${result.latencyMs}ms) — ${result.message}"
+            _testingSingleModelKey.value = null
             refreshDiagnostics()
         }
+    }
+
+    fun testAllModels(engineId: String) {
+        batchTestJob?.cancel()
+        batchTestJob = viewModelScope.launch {
+            try {
+                _batchTestProgress.value = BatchModelTestProgress(engineId, 0, 0, "A preparar...")
+                val summary = container.aiOrchestrator.testAllModels(engineId) { tested, total, currentModel ->
+                    _batchTestProgress.value = BatchModelTestProgress(engineId, tested, total, currentModel)
+                }
+                _engineFeedback.value = summary
+                refreshDiagnostics()
+            } catch (_: CancellationException) {
+                _engineFeedback.value = "Teste em lote interrompido pelo utilizador."
+            } finally {
+                _batchTestProgress.value = null
+            }
+        }
+    }
+
+    fun cancelBatchModelTest() {
+        batchTestJob?.cancel()
+        batchTestJob = null
+        _batchTestProgress.value = null
     }
 
     fun addCustomEngine(name: String, baseUrl: String, model: String, apiKey: String) {
@@ -198,8 +303,11 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                 _engineFeedback.value = "O URL base do motor personalizado deve começar com https://."
                 return@launch
             }
-            container.engineRegistry.addCustomEngine(name, baseUrl, model, apiKey)
+            val created = container.engineRegistry.addCustomEngine(name, baseUrl, model, apiKey)
             _engineFeedback.value = "Motor personalizado adicionado."
+            if (apiKey.isNotBlank()) {
+                refreshEngineCatalog(created.id)
+            }
             refreshDiagnostics()
         }
     }
@@ -214,6 +322,80 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun clearEngineFeedback() {
         _engineFeedback.value = null
+    }
+
+    // --- Motores de Voz opcionais ---
+
+    fun saveVoiceEngineConfig(
+        providerId: String,
+        baseUrl: String,
+        model: String,
+        enabled: Boolean,
+        newApiKey: String?
+    ) {
+        val preset = VoiceProviderPreset.fromId(providerId)
+        val cleanUrl = baseUrl.trim().ifBlank { preset.defaultBaseUrl }
+        if (preset.requiresApiKey && cleanUrl.isNotBlank() && !cleanUrl.startsWith("https://")) {
+            _voiceEngineFeedback.value = "O URL do motor de voz deve começar com https://."
+            return
+        }
+        container.preferencesRepository.update {
+            it.copy(
+                voiceEngineProvider = preset.id,
+                voiceEngineBaseUrl = cleanUrl,
+                voiceEngineModel = model.trim().ifBlank { preset.defaultModel },
+                voiceEngineEnabled = enabled
+            )
+        }
+        if (newApiKey != null) {
+            if (newApiKey.isBlank()) {
+                container.secureKeyRepository.removeApiKey(VoiceApiTester.VOICE_API_KEY_SLOT)
+            } else {
+                container.secureKeyRepository.saveApiKey(VoiceApiTester.VOICE_API_KEY_SLOT, newApiKey.trim())
+            }
+            _voiceKeyMasked.value = loadVoiceMaskedKey()
+        }
+        _voiceEngineFeedback.value = if (enabled) {
+            "Configuração do motor de voz (${preset.displayName}) guardada."
+        } else {
+            "Motor de voz opcional desativado. A usar voz nativa Android."
+        }
+    }
+
+    fun testVoiceApiConnection(
+        providerId: String,
+        baseUrl: String,
+        model: String,
+        typedApiKey: String
+    ) {
+        viewModelScope.launch {
+            _testingVoiceEngine.value = true
+            val preset = VoiceProviderPreset.fromId(providerId)
+            val keyToUse = typedApiKey.trim().ifBlank {
+                container.secureKeyRepository.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT)
+            }
+            when (val res = VoiceApiTester.testConnection(preset, baseUrl, keyToUse, model)) {
+                is VoiceConnectionResult.Ok -> {
+                    _voiceEngineFeedback.value = if (res.latencyMs > 0) {
+                        "${res.message} (${res.latencyMs}ms)"
+                    } else {
+                        res.message
+                    }
+                }
+                is VoiceConnectionResult.Error -> {
+                    _voiceEngineFeedback.value = res.message
+                }
+            }
+            _testingVoiceEngine.value = false
+        }
+    }
+
+    private fun loadVoiceMaskedKey(): String {
+        return if (container.secureKeyRepository.hasApiKey(VoiceApiTester.VOICE_API_KEY_SLOT)) {
+            container.secureKeyRepository.getMaskedKey(VoiceApiTester.VOICE_API_KEY_SLOT)
+        } else {
+            ""
+        }
     }
 
     // --- Aplicações ---
@@ -262,7 +444,13 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun updateFloatingPosition(position: FloatingButtonPosition) {
+        container.preferencesRepository.saveFloatingCoordinates(-1, -1)
         container.preferencesRepository.update { it.copy(floatingPosition = position) }
+    }
+
+    fun resetFloatingPosition() {
+        container.preferencesRepository.saveFloatingCoordinates(-1, -1)
+        container.preferencesRepository.update { it.copy(floatingPosition = FloatingButtonPosition.MIDDLE_RIGHT) }
     }
 
     fun setFloatingEnabled(enabled: Boolean) {
@@ -275,6 +463,16 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setRequireConfirmation(enabled: Boolean) {
         container.preferencesRepository.update { it.copy(requireConfirmationForSensitive = enabled) }
+    }
+
+    fun setAutonomousMode(enabled: Boolean) {
+        container.preferencesRepository.update { it.copy(autonomousMode = enabled) }
+    }
+
+    fun setVoiceSilenceTimeoutMs(timeoutMs: Long) {
+        container.preferencesRepository.update {
+            it.copy(voiceSilenceTimeoutMs = timeoutMs.coerceIn(1000L, 6000L))
+        }
     }
 
     fun setMaxNavigationSteps(steps: Int) {

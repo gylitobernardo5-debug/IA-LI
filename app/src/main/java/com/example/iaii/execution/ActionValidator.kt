@@ -21,15 +21,23 @@ object ActionValidator {
         "next", "previous", "seguinte", "anterior"
     )
 
+    private val allowedVideoModes = setOf("next", "wait_end", "")
+
     fun validate(
         action: PlannedAction,
         screenContext: String = "",
-        enforceConfirmation: Boolean = true
+        enforceConfirmation: Boolean = true,
+        autonomousMode: Boolean = false
     ): ActionValidationResult {
         when (action.action) {
             ActionType.OPEN_APP -> {
                 if (action.target.isBlank()) {
                     return ActionValidationResult.Rejected("open_app requer o nome ou pacote da aplicação.")
+                }
+            }
+            ActionType.PLAYSTORE_INSTALL -> {
+                if (action.target.isBlank()) {
+                    return ActionValidationResult.Rejected("playstore_install requer o nome da aplicação a procurar.")
                 }
             }
             ActionType.FIND_AND_CLICK, ActionType.LONG_CLICK, ActionType.VERIFY_ELEMENT -> {
@@ -50,19 +58,26 @@ object ActionValidator {
                     return ActionValidationResult.Rejected("Direção inválida: ${action.direction}.")
                 }
             }
+            ActionType.CONTINUOUS_VIDEO_NEXT -> {
+                if (action.direction.lowercase() !in allowedVideoModes) {
+                    return ActionValidationResult.Rejected("Modo de vídeo inválido: ${action.direction}.")
+                }
+            }
             ActionType.WAIT -> {
                 if (action.timeoutMs < 0L || action.timeoutMs > 10_000L) {
                     return ActionValidationResult.Rejected("wait excede o limite permitido de 10 segundos.")
                 }
             }
-            ActionType.BACK, ActionType.HOME, ActionType.READ_SCREEN -> Unit
+            ActionType.BACK, ActionType.HOME, ActionType.READ_SCREEN,
+            ActionType.LIKE_VISIBLE_POSTS, ActionType.STOP_LOOP -> Unit
         }
 
         val assessment = SafetyPolicy.assess(
             actionType = action.action.wireName,
             target = action.target,
             text = action.text,
-            screenContext = screenContext
+            screenContext = screenContext,
+            autonomousMode = autonomousMode
         )
         if (!assessment.allowed) {
             return ActionValidationResult.Rejected(assessment.reason)

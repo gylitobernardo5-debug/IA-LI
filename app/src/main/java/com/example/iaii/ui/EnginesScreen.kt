@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,7 +18,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,15 +40,20 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.iaii.BatchModelTestProgress
 import com.example.iaii.engines.EngineConfig
-import com.example.iaii.engines.EngineType
+import com.example.iaii.engines.ModelCatalogItem
+import com.example.iaii.engines.ModelHealthStatus
 import com.example.iaii.storage.UserSettings
 
 @Composable
 fun EnginesScreen(
     engines: List<EngineConfig>,
+    modelCatalog: Map<String, List<ModelCatalogItem>>,
     settings: UserSettings,
     testingEngineId: String?,
+    testingSingleModelKey: String?,
+    batchTestProgress: BatchModelTestProgress?,
     feedback: String?,
     onAutoSelectChanged: (Boolean) -> Unit,
     onAutoFallbackChanged: (Boolean) -> Unit,
@@ -57,7 +61,11 @@ fun EnginesScreen(
     onToggleEnabled: (EngineConfig, Boolean) -> Unit,
     onSaveApiKey: (EngineConfig, String) -> Unit,
     onUpdateModel: (EngineConfig, String) -> Unit,
-    onTestEngine: (String) -> Unit,
+    onRefreshCatalog: (String) -> Unit,
+    onTestAllModels: (String) -> Unit,
+    onCancelBatchTest: () -> Unit,
+    onTestSingleModel: (String, String) -> Unit,
+    onSelectModel: (String, String) -> Unit,
     onAddCustomEngine: (String, String, String, String) -> Unit,
     onDeleteCustomEngine: (String) -> Unit,
     onDismissFeedback: () -> Unit,
@@ -68,6 +76,13 @@ fun EnginesScreen(
     var customUrl by remember { mutableStateOf("https://") }
     var customModel by remember { mutableStateOf("") }
     var customKey by remember { mutableStateOf("") }
+
+    val totalFunctional = remember(modelCatalog) {
+        modelCatalog.values.flatten().count { it.status == ModelHealthStatus.FUNCTIONAL }
+    }
+    val totalDiscovered = remember(modelCatalog) {
+        modelCatalog.values.sumOf { it.size }
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -81,7 +96,7 @@ fun EnginesScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Chaves guardadas localmente com encriptação AES-256 (Android Keystore). Sem garantias de planos gratuitos.",
+                text = "Descoberta automática completa dos catálogos · $totalDiscovered modelos descobertos ($totalFunctional funcionais). Chaves encriptadas em AES-256.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -98,16 +113,16 @@ fun EnginesScreen(
 
         item {
             SectionCard {
-                SectionHeader(title = "Seleção e recuperação")
+                SectionHeader(title = "Seleção inteligente e fallback")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Seleção automática", style = MaterialTheme.typography.bodyMedium)
+                        Text("Seleção automática de modelos funcionais", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Escolhe o motor operacional com maior prioridade.",
+                            "Prioriza automaticamente os modelos testados como FUNCIONAIS com menor latência.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -127,7 +142,7 @@ fun EnginesScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Alternância automática (fallback)", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Se um motor falhar ou atingir quota, tenta o próximo configurado.",
+                            "Evita modelos indisponíveis, incompatíveis ou com quota esgotada.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -142,15 +157,25 @@ fun EnginesScreen(
         }
 
         items(engines, key = { it.id }) { engine ->
+            val engineCatalog = modelCatalog[engine.id].orEmpty()
+            val progressForThis = batchTestProgress?.takeIf { it.engineId == engine.id }
             EngineCard(
                 engine = engine,
+                catalog = engineCatalog,
                 isManualSelected = !settings.autoSelectEngine && settings.manualEngineId == engine.id,
-                isTesting = testingEngineId == engine.id,
+                isRefreshing = testingEngineId == engine.id,
+                batchProgress = progressForThis,
+                anyBatchRunning = batchTestProgress != null,
+                testingSingleModelKey = testingSingleModelKey,
                 onSelectManual = { onSelectManualEngine(engine.id) },
                 onToggleEnabled = { onToggleEnabled(engine, it) },
                 onSaveApiKey = { onSaveApiKey(engine, it) },
                 onUpdateModel = { onUpdateModel(engine, it) },
-                onTestConnection = { onTestEngine(engine.id) },
+                onRefreshCatalog = { onRefreshCatalog(engine.id) },
+                onTestAllModels = { onTestAllModels(engine.id) },
+                onCancelBatchTest = onCancelBatchTest,
+                onTestSingleModel = { modelId -> onTestSingleModel(engine.id, modelId) },
+                onSelectModel = { modelId -> onSelectModel(engine.id, modelId) },
                 onDeleteCustom = if (engine.id.startsWith("custom_")) {
                     { onDeleteCustomEngine(engine.id) }
                 } else {
@@ -198,7 +223,7 @@ fun EnginesScreen(
                     OutlinedTextField(
                         value = customModel,
                         onValueChange = { customModel = it },
-                        label = { Text("ID do modelo") },
+                        label = { Text("ID do modelo inicial (opcional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("custom_engine_model_input")
                     )
@@ -238,18 +263,27 @@ fun EnginesScreen(
 @Composable
 private fun EngineCard(
     engine: EngineConfig,
+    catalog: List<ModelCatalogItem>,
     isManualSelected: Boolean,
-    isTesting: Boolean,
+    isRefreshing: Boolean,
+    batchProgress: BatchModelTestProgress?,
+    anyBatchRunning: Boolean,
+    testingSingleModelKey: String?,
     onSelectManual: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onSaveApiKey: (String) -> Unit,
     onUpdateModel: (String) -> Unit,
-    onTestConnection: () -> Unit,
+    onRefreshCatalog: () -> Unit,
+    onTestAllModels: () -> Unit,
+    onCancelBatchTest: () -> Unit,
+    onTestSingleModel: (String) -> Unit,
+    onSelectModel: (String) -> Unit,
     onDeleteCustom: (() -> Unit)?
 ) {
     var apiKeyInput by remember(engine.id) { mutableStateOf("") }
     var modelInput by remember(engine.id, engine.selectedModel) { mutableStateOf(engine.selectedModel) }
     var showKey by remember { mutableStateOf(false) }
+    var catalogExpanded by remember(engine.id) { mutableStateOf(false) }
 
     SectionCard {
         Row(
@@ -268,8 +302,10 @@ private fun EngineCard(
                     text = "${engine.lastStatus}$latencyLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = when {
-                        engine.lastStatus == "Operacional" -> MaterialTheme.colorScheme.primary
-                        engine.lastStatus.startsWith("Erro") || engine.lastStatus.startsWith("Falha") -> MaterialTheme.colorScheme.error
+                        engine.lastStatus == "Operacional" || engine.lastStatus.contains("funcional") ->
+                            MaterialTheme.colorScheme.primary
+                        engine.lastStatus.startsWith("Erro") || engine.lastStatus.startsWith("Falha") ->
+                            MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                 )
@@ -290,112 +326,158 @@ private fun EngineCard(
             )
         }
 
-        run {
-            if (engine.hasApiKey) {
-                Text(
-                    text = "Chave guardada: ${engine.maskedKey}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = apiKeyInput,
-                    onValueChange = { apiKeyInput = it },
-                    label = { Text(if (engine.hasApiKey) "Substituir API Key" else "API Key") },
-                    singleLine = true,
-                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showKey = !showKey }) {
-                            Icon(
-                                imageVector = if (showKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                contentDescription = stringResource(R.string.cd_toggle_visibility)
-                            )
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("engine_key_input_${engine.id}")
-                )
-                OutlinedButton(
-                    onClick = {
-                        onSaveApiKey(apiKeyInput)
-                        apiKeyInput = ""
-                    },
-                    modifier = Modifier
-                        .height(52.dp)
-                        .testTag("engine_save_key_${engine.id}"),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(if (apiKeyInput.isBlank() && engine.hasApiKey) "Limpar" else "Guardar")
-                }
-            }
-
-            OutlinedTextField(
-                value = modelInput,
-                onValueChange = { modelInput = it },
-                label = { Text("Modelo") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("engine_model_input_${engine.id}")
+        if (engine.hasApiKey) {
+            Text(
+                text = "Chave guardada: ${engine.maskedKey}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
             )
+        }
 
-            if (engine.availableModels.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    engine.availableModels.take(3).forEach { candidate ->
-                        FilterChip(
-                            selected = modelInput == candidate,
-                            onClick = {
-                                modelInput = candidate
-                                onUpdateModel(candidate)
-                            },
-                            label = {
-                                Text(
-                                    text = candidate.substringAfterLast("/").take(18),
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = apiKeyInput,
+                onValueChange = { apiKeyInput = it },
+                label = { Text(if (engine.hasApiKey) "Substituir API Key" else "API Key") },
+                singleLine = true,
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showKey = !showKey }) {
+                        Icon(
+                            imageVector = if (showKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = stringResource(R.string.cd_toggle_visibility)
                         )
                     }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("engine_key_input_${engine.id}")
+            )
+            OutlinedButton(
+                onClick = {
+                    onSaveApiKey(apiKeyInput)
+                    apiKeyInput = ""
+                    catalogExpanded = true
+                },
+                modifier = Modifier
+                    .height(52.dp)
+                    .testTag("engine_save_key_${engine.id}"),
+                shape = RoundedCornerShape(10.dp)
             ) {
-                OutlinedButton(
-                    onClick = {
+                Text(if (apiKeyInput.isBlank() && engine.hasApiKey) "Limpar" else "Guardar")
+            }
+        }
+
+        OutlinedTextField(
+            value = modelInput,
+            onValueChange = { modelInput = it },
+            label = { Text("Modelo ativo") },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("engine_model_input_${engine.id}")
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    onRefreshCatalog()
+                    catalogExpanded = true
+                },
+                enabled = !isRefreshing && engine.hasApiKey,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("engine_test_${engine.id}"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isRefreshing) "A atualizar..." else "Atualizar catálogo")
+            }
+            OutlinedButton(
+                onClick = onSelectManual,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("engine_select_${engine.id}"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isManualSelected) "Selecionado" else "Usar manual")
+            }
+        }
+
+        if (batchProgress != null) {
+            Text(
+                text = "A testar ${batchProgress.tested}/${batchProgress.total}: ${batchProgress.currentModel.take(40)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            OutlinedButton(
+                onClick = onCancelBatchTest,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("stop_batch_test_${engine.id}"),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Parar teste")
+            }
+        } else {
+            Button(
+                onClick = {
+                    if (modelInput.isNotBlank() && modelInput != engine.selectedModel) {
                         onUpdateModel(modelInput)
-                        onTestConnection()
-                    },
-                    enabled = !isTesting && engine.hasApiKey,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("engine_test_${engine.id}"),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(if (isTesting) "A testar..." else "Testar ligação")
-                }
-                OutlinedButton(
-                    onClick = onSelectManual,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("engine_select_${engine.id}"),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(if (isManualSelected) "Selecionado" else "Usar manual")
-                }
+                    }
+                    catalogExpanded = true
+                    onTestAllModels()
+                },
+                enabled = engine.hasApiKey && !anyBatchRunning && !isRefreshing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("test_all_models_${engine.id}"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("TESTAR TODOS OS MODELOS")
+            }
+        }
+
+        if (catalog.isNotEmpty()) {
+            OutlinedButton(
+                onClick = { catalogExpanded = !catalogExpanded },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("toggle_catalog_${engine.id}"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    if (catalogExpanded) {
+                        "Ocultar catálogo (${catalog.size})"
+                    } else {
+                        "Ver todos os modelos (${catalog.size})"
+                    }
+                )
+            }
+            if (catalogExpanded) {
+                EngineCatalogPanel(
+                    engineId = engine.id,
+                    selectedModel = engine.selectedModel,
+                    catalog = catalog,
+                    testingSingleModelKey = testingSingleModelKey,
+                    onTestSingleModel = onTestSingleModel,
+                    onSelectModel = { modelId ->
+                        modelInput = modelId
+                        onSelectModel(modelId)
+                    }
+                )
             }
         }
     }

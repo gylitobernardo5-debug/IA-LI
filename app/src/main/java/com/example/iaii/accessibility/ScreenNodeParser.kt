@@ -1,6 +1,7 @@
 package com.example.iaii.accessibility
 
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import java.security.MessageDigest
 
@@ -10,8 +11,8 @@ import java.security.MessageDigest
  */
 object ScreenNodeParser {
 
-    private const val MAX_NODES = 180
-    private const val MAX_DEPTH = 18
+    private const val MAX_NODES = 220
+    private const val MAX_DEPTH = 20
 
     fun parse(root: AccessibilityNodeInfo?, windowTitle: String = ""): ScreenSnapshot? {
         if (root == null) return null
@@ -41,7 +42,6 @@ object ScreenNodeParser {
                 if (actions.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD }) {
                     if (isHorizontalContainer(className)) canScrollLeft = true else canScrollUp = true
                 }
-                // Fallback quando a lista não reporta actionList detalhada
                 if (!canScrollDown && !canScrollRight) {
                     if (isHorizontalContainer(className)) canScrollRight = true else canScrollDown = true
                 }
@@ -52,15 +52,27 @@ object ScreenNodeParser {
 
             val rawText = node.text?.toString().orEmpty().trim()
             val rawDesc = node.contentDescription?.toString().orEmpty().trim()
+            val rawStateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                node.stateDescription?.toString().orEmpty().trim()
+            } else {
+                ""
+            }
             val viewId = node.viewIdResourceName.orEmpty()
+            val isVideoClass = className.contains("VideoView", ignoreCase = true) ||
+                className.contains("PlayerView", ignoreCase = true) ||
+                className.contains("ExoPlayer", ignoreCase = true) ||
+                className.contains("SeekBar", ignoreCase = true)
+
             val isRelevant = rawText.isNotEmpty() ||
                 rawDesc.isNotEmpty() ||
+                rawStateDesc.isNotEmpty() ||
                 node.isClickable ||
                 node.isEditable ||
                 node.isScrollable ||
                 node.isCheckable ||
                 node.isSelected ||
-                shortRole == "Tab"
+                shortRole == "Tab" ||
+                isVideoClass
 
             val childIsList = inList ||
                 className.contains("RecyclerView", ignoreCase = true) ||
@@ -87,7 +99,8 @@ object ScreenNodeParser {
                         isPassword = node.isPassword,
                         isListItem = inList && node.isClickable,
                         depth = depth,
-                        bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom)
+                        bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom),
+                        stateDescription = if (node.isPassword) "" else rawStateDesc
                     )
                 )
             }
@@ -134,10 +147,11 @@ object ScreenNodeParser {
     fun computeFingerprint(packageName: String, elements: List<ScreenElement>): String {
         val signature = buildString {
             append(packageName).append("|")
-            elements.take(40).forEach { el ->
+            elements.take(45).forEach { el ->
                 append(el.role).append(":")
                 append(el.displayLabel.take(24)).append(":")
-                append(if (el.isSelected) "1" else "0").append(";")
+                append(if (el.isSelected) "1" else "0").append(":")
+                append(el.stateDescription.take(12)).append(";")
             }
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(signature.toByteArray(Charsets.UTF_8))
@@ -152,6 +166,8 @@ object ScreenNodeParser {
             className.contains("Switch") || className.contains("Toggle") -> "Interruptor"
             className.contains("CheckBox") -> "CaixaSelecao"
             className.contains("RadioButton") -> "Opcao"
+            className.contains("SeekBar") -> "SeekBar"
+            className.contains("VideoView") || className.contains("PlayerView") || className.contains("ExoPlayer") -> "VideoPlayer"
             className.contains("Dialog") -> "Dialog"
             className.contains("RecyclerView") || className.contains("ListView") -> "Lista"
             className.contains("ViewPager") -> "Paginas"

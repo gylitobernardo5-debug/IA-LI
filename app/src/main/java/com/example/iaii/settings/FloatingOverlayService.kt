@@ -1,6 +1,7 @@
 package com.example.iaii.settings
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
@@ -17,7 +18,9 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -34,21 +37,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
- * Serviço nativo de botão flutuante estático sobre outras aplicações.
- * Funciona integralmente em segundo plano mesmo após fechar a aplicação principal:
- * - Declara tipo de foreground service compatível com microfone (Android 11–15+).
- * - NÃO é arrastável (sem OnTouchListener de movimento).
- * - NÃO apresenta alças, puxadores ou indicadores de arrastamento.
- * - NÃO possui botão de reiniciar ou reboot.
- * - NÃO possui animações nem movimentos.
- * - Exibe estado, resumo curto, iniciar/cancelar, confirmação de segurança inline e paragem de emergência.
+ * Balão flutuante nativo da IA Ii com identidade Preto Profundo + Verde Neon:
+ * - Arrastável livremente com o dedo em qualquer zona do ecrã.
+ * - Guarda automaticamente a última posição (X, Y) e restaura ao reabrir.
+ * - Sem alças, sem puxadores, sem animações, sem movimentos automáticos e sem reboot.
+ * - Funciona integralmente em segundo plano sobre outras aplicações.
+ * - Inclui finalizar fala manualmente, confirmação inline de ações de risco e paragem de emergência.
  */
 class FloatingOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
     private var containerView: LinearLayout? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
     private var statusBadge: TextView? = null
     private var messageView: TextView? = null
     private var confirmPanel: LinearLayout? = null
@@ -68,8 +71,8 @@ class FloatingOverlayService : Service() {
         val app = applicationContext as IaIiApplication
         when (intent?.action) {
             ACTION_EMERGENCY_STOP -> {
-                app.container.executionCoordinator.emergencyStop()
                 app.container.voiceRecognizerManager.stop()
+                app.container.executionCoordinator.emergencyStop()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -79,7 +82,8 @@ class FloatingOverlayService : Service() {
             }
             ACTION_UPDATE_POSITION -> {
                 if (containerView != null) {
-                    applyPosition(app.container.preferencesRepository.settings.value.floatingPosition)
+                    val settings = app.container.preferencesRepository.settings.value
+                    applyPresetOrSavedPosition(settings.floatingPosition, settings.floatingX, settings.floatingY)
                 }
                 return START_STICKY
             }
@@ -90,13 +94,14 @@ class FloatingOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundSafely("Pronta. Toque em Falar em qualquer app.")
+        startForegroundSafely("Pronta. Toque para falar ou arraste para posicionar.")
 
         if (containerView == null) {
-            createStaticOverlay(app)
+            createDraggableOverlay(app)
             observeState(app)
         } else {
-            applyPosition(app.container.preferencesRepository.settings.value.floatingPosition)
+            val settings = app.container.preferencesRepository.settings.value
+            applyPresetOrSavedPosition(settings.floatingPosition, settings.floatingX, settings.floatingY)
         }
 
         _isRunning.value = true
@@ -139,17 +144,78 @@ class FloatingOverlayService : Service() {
         manager.notify(ServiceNotificationHelper.NOTIFICATION_ID, notification)
     }
 
-    private fun createStaticOverlay(app: IaIiApplication) {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createDraggableOverlay(app: IaIiApplication) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startParamX = 0
+        var startParamY = 0
+        var dragging = false
+
+        fun attachDragBehavior(view: View, onTap: (() -> Unit)? = null) {
+            view.setOnTouchListener { _, event ->
+                val params = layoutParams ?: return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startParamX = params.x
+                        startParamY = params.y
+                        dragging = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downRawX
+                        val dy = event.rawY - downRawY
+                        if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            val clamped = clampCoordinates(
+                                x = (startParamX + dx).toInt(),
+                                y = (startParamY + dy).toInt()
+                            )
+                            params.x = clamped.first
+                            params.y = clamped.second
+                            try {
+                                windowManager?.updateViewLayout(containerView, params)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (dragging) {
+                            app.container.preferencesRepository.saveFloatingCoordinates(params.x, params.y)
+                        } else {
+                            onTap?.invoke()
+                        }
+                        dragging = false
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (dragging) {
+                            app.container.preferencesRepository.saveFloatingCoordinates(params.x, params.y)
+                        }
+                        dragging = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = roundedRect("#121316", "#2A2C31", 16)
+            background = roundedRect("#0A110D", "#1F3829", 14)
         }
 
         val stateText = TextView(this).apply {
             text = "IA Ii · Pronto"
-            setTextColor(Color.parseColor("#56B79F"))
+            setTextColor(Color.parseColor("#00E676"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
@@ -158,28 +224,27 @@ class FloatingOverlayService : Service() {
 
         val msgText = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#D9DCE2"))
+            setTextColor(Color.parseColor("#F1F7F3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(132)
+            maxWidth = dp(138)
             setPadding(dp(4), dp(0), dp(4), dp(4))
             visibility = View.GONE
         }
 
-        // Painel inline para confirmar ações sensíveis sem precisar voltar para o app
         val confirmBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = roundedRect("#2A1A14", "#8C5A00", 10)
+            background = roundedRect("#261D06", "#F2B63D", 8)
             visibility = View.GONE
         }
 
         val confirmTitle = TextView(this).apply {
             text = "Confirmar ação?"
-            setTextColor(Color.parseColor("#F9E5C1"))
+            setTextColor(Color.parseColor("#FFDF9B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER
             maxLines = 2
@@ -189,26 +254,26 @@ class FloatingOverlayService : Service() {
 
         val confirmBtn = TextView(this).apply {
             text = "Confirmar"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#2E1E00"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minWidth = dp(84)
+            minWidth = dp(86)
             minHeight = dp(48)
-            background = roundedRect("#8C5A00", "#E0A646", 8)
-            contentDescription = "Confirmar ação sensível"
+            background = roundedRect("#F2B63D", "#F2B63D", 8)
+            contentDescription = "Confirmar ação de alto risco"
             setOnClickListener { app.container.executionCoordinator.confirmPendingAction() }
         }
 
         val denyBtn = TextView(this).apply {
             text = "Cancelar"
-            setTextColor(Color.parseColor("#F1F1ED"))
+            setTextColor(Color.parseColor("#F1F7F3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
-            minWidth = dp(84)
+            minWidth = dp(86)
             minHeight = dp(48)
-            background = roundedRect("#212328", "#32353C", 8)
-            contentDescription = "Cancelar ação sensível"
+            background = roundedRect("#15241B", "#2B593D", 8)
+            contentDescription = "Cancelar ação"
             setOnClickListener { app.container.executionCoordinator.denyPendingAction() }
         }
 
@@ -224,52 +289,61 @@ class FloatingOverlayService : Service() {
 
         val mainBtn = TextView(this).apply {
             text = "Falar"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#031A0D"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minWidth = dp(84)
+            minWidth = dp(86)
             minHeight = dp(48)
-            background = roundedRect("#0F5C4D", "#0F5C4D", 10)
-            contentDescription = "Iniciar ou cancelar comando de voz"
-            setOnClickListener {
-                val hasMic = ContextCompat.checkSelfPermission(
-                    this@FloatingOverlayService,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!hasMic) {
-                    app.container.executionCoordinator.setVoiceError("Autorize o microfone na app IA Ii.")
-                    return@setOnClickListener
-                }
-                val current = app.container.commandQueue.state.value
-                if (current == AssistantState.LISTENING ||
-                    current == AssistantState.PLANNING ||
-                    current == AssistantState.EXECUTING
-                ) {
-                    app.container.voiceRecognizerManager.stop()
-                    app.container.executionCoordinator.cancelCurrent()
-                } else {
-                    app.container.executionCoordinator.setListeningState(true)
-                    app.container.voiceRecognizerManager.startListening(
-                        app.container.preferencesRepository.settings.value.languageTag
-                    )
-                }
-            }
+            background = roundedRect("#00E676", "#00E676", 8)
+            contentDescription = "Iniciar ou terminar comando de voz"
         }
 
         val stopBtn = TextView(this).apply {
             text = "Parar"
-            setTextColor(Color.parseColor("#FCD9D6"))
+            setTextColor(Color.parseColor("#FFC7C9"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
-            minWidth = dp(84)
+            minWidth = dp(86)
             minHeight = dp(48)
-            background = roundedRect("#5C1B18", "#B42318", 10)
+            background = roundedRect("#381214", "#FF5A5F", 8)
             contentDescription = "Paragem de emergência"
-            setOnClickListener {
-                app.container.voiceRecognizerManager.stop()
-                app.container.executionCoordinator.emergencyStop()
+        }
+
+        attachDragBehavior(root)
+        attachDragBehavior(stateText)
+        attachDragBehavior(msgText)
+        attachDragBehavior(mainBtn) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this@FloatingOverlayService,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                app.container.executionCoordinator.setVoiceError("Autorize o microfone na app IA Ii.")
+                return@attachDragBehavior
             }
+            val current = app.container.commandQueue.state.value
+            if (app.container.voiceRecognizerManager.isSessionActive()) {
+                app.container.voiceRecognizerManager.finishManually()
+            } else if (current == AssistantState.PLANNING ||
+                current == AssistantState.EXECUTING ||
+                current == AssistantState.VERIFYING ||
+                current == AssistantState.RECOVERING
+            ) {
+                app.container.voiceRecognizerManager.stop()
+                app.container.executionCoordinator.cancelCurrent()
+            } else {
+                val cfg = app.container.preferencesRepository.settings.value
+                app.container.executionCoordinator.setListeningState(true)
+                app.container.voiceRecognizerManager.startListening(
+                    languageTag = cfg.languageTag,
+                    silenceTimeoutMs = cfg.voiceSilenceTimeoutMs
+                )
+            }
+        }
+        attachDragBehavior(stopBtn) {
+            app.container.voiceRecognizerManager.stop()
+            app.container.executionCoordinator.emergencyStop()
         }
 
         val spacer = LinearLayout.LayoutParams(
@@ -297,7 +371,9 @@ class FloatingOverlayService : Service() {
         actionButton = mainBtn
         emergencyButton = stopBtn
 
-        val params = buildLayoutParams(app.container.preferencesRepository.settings.value.floatingPosition)
+        val settings = app.container.preferencesRepository.settings.value
+        val params = buildLayoutParams(settings.floatingPosition, settings.floatingX, settings.floatingY)
+        layoutParams = params
         windowManager?.addView(root, params)
     }
 
@@ -305,15 +381,15 @@ class FloatingOverlayService : Service() {
         serviceScope.launch {
             app.container.executionCoordinator.uiState.collectLatest { ui ->
                 val (label, colorHex, actionLabel) = when (ui.state) {
-                    AssistantState.OFF -> Triple("Desativado", "#A0A4AC", "Ativar")
-                    AssistantState.CHECKING -> Triple("A verificar", "#7EB4E2", "Cancelar")
-                    AssistantState.READY -> Triple("Pronto", "#56B79F", "Falar")
-                    AssistantState.LISTENING -> Triple("A ouvir", "#7EB4E2", "Cancelar")
-                    AssistantState.PLANNING -> Triple("A planear", "#E0A646", "Cancelar")
-                    AssistantState.EXECUTING -> Triple("A executar", "#E0A646", "Cancelar")
-                    AssistantState.VERIFYING -> Triple("A verificar", "#7EB4E2", "Cancelar")
-                    AssistantState.RECOVERING -> Triple("A recuperar", "#E0A646", "Cancelar")
-                    AssistantState.ERROR -> Triple("Erro", "#EB7B75", "Falar")
+                    AssistantState.OFF -> Triple("Desativado", "#9FB0A5", "Ativar")
+                    AssistantState.CHECKING -> Triple("A verificar", "#39D9A9", "Cancelar")
+                    AssistantState.READY -> Triple("Pronto", "#00E676", "Falar")
+                    AssistantState.LISTENING -> Triple("A ouvir", "#00E676", "Concluir")
+                    AssistantState.PLANNING -> Triple("A planear", "#F2B63D", "Cancelar")
+                    AssistantState.EXECUTING -> Triple("A executar", "#F2B63D", "Cancelar")
+                    AssistantState.VERIFYING -> Triple("A verificar", "#39D9A9", "Cancelar")
+                    AssistantState.RECOVERING -> Triple("A recuperar", "#F2B63D", "Cancelar")
+                    AssistantState.ERROR -> Triple("Erro", "#FF5A5F", "Falar")
                 }
                 statusBadge?.text = "IA Ii · $label"
                 statusBadge?.setTextColor(Color.parseColor(colorHex))
@@ -332,28 +408,26 @@ class FloatingOverlayService : Service() {
                     confirmPanel?.visibility = View.GONE
                 }
 
-                updateNotificationText("$label · ${shortMsg.ifBlank { "Botão flutuante fixo." }}")
-            }
-        }
-        serviceScope.launch {
-            app.container.preferencesRepository.settings.collectLatest { settings ->
-                if (containerView != null) {
-                    applyPosition(settings.floatingPosition)
-                }
+                updateNotificationText("$label · ${shortMsg.ifBlank { "Balão arrastável ativo." }}")
             }
         }
     }
 
-    private fun applyPosition(position: FloatingButtonPosition) {
+    private fun applyPresetOrSavedPosition(position: FloatingButtonPosition, savedX: Int, savedY: Int) {
         val view = containerView ?: return
-        val params = buildLayoutParams(position)
+        val params = buildLayoutParams(position, savedX, savedY)
+        layoutParams = params
         try {
             windowManager?.updateViewLayout(view, params)
         } catch (_: Exception) {
         }
     }
 
-    private fun buildLayoutParams(position: FloatingButtonPosition): WindowManager.LayoutParams {
+    private fun buildLayoutParams(
+        position: FloatingButtonPosition,
+        savedX: Int,
+        savedY: Int
+    ): WindowManager.LayoutParams {
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -361,13 +435,10 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val gravity = when (position) {
-            FloatingButtonPosition.TOP_RIGHT -> Gravity.TOP or Gravity.END
-            FloatingButtonPosition.MIDDLE_RIGHT -> Gravity.CENTER_VERTICAL or Gravity.END
-            FloatingButtonPosition.BOTTOM_RIGHT -> Gravity.BOTTOM or Gravity.END
-            FloatingButtonPosition.TOP_LEFT -> Gravity.TOP or Gravity.START
-            FloatingButtonPosition.MIDDLE_LEFT -> Gravity.CENTER_VERTICAL or Gravity.START
-            FloatingButtonPosition.BOTTOM_LEFT -> Gravity.BOTTOM or Gravity.START
+        val initialCoords = if (savedX >= 0 && savedY >= 0) {
+            clampCoordinates(savedX, savedY)
+        } else {
+            presetToCoordinates(position)
         }
 
         return WindowManager.LayoutParams(
@@ -378,14 +449,40 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            this.gravity = gravity
-            this.x = dp(12)
-            this.y = when (position) {
-                FloatingButtonPosition.TOP_RIGHT, FloatingButtonPosition.TOP_LEFT -> dp(96)
-                FloatingButtonPosition.BOTTOM_RIGHT, FloatingButtonPosition.BOTTOM_LEFT -> dp(120)
-                else -> 0
-            }
+            gravity = Gravity.TOP or Gravity.START
+            x = initialCoords.first
+            y = initialCoords.second
         }
+    }
+
+    private fun presetToCoordinates(position: FloatingButtonPosition): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels
+        val h = metrics.heightPixels
+        val approxW = dp(112)
+        val approxH = dp(150)
+        val margin = dp(12)
+        val x = when (position) {
+            FloatingButtonPosition.TOP_LEFT,
+            FloatingButtonPosition.MIDDLE_LEFT,
+            FloatingButtonPosition.BOTTOM_LEFT -> margin
+            FloatingButtonPosition.TOP_RIGHT,
+            FloatingButtonPosition.MIDDLE_RIGHT,
+            FloatingButtonPosition.BOTTOM_RIGHT -> (w - approxW - margin).coerceAtLeast(margin)
+        }
+        val y = when (position) {
+            FloatingButtonPosition.TOP_LEFT, FloatingButtonPosition.TOP_RIGHT -> dp(96)
+            FloatingButtonPosition.MIDDLE_LEFT, FloatingButtonPosition.MIDDLE_RIGHT -> ((h - approxH) / 2).coerceAtLeast(dp(64))
+            FloatingButtonPosition.BOTTOM_LEFT, FloatingButtonPosition.BOTTOM_RIGHT -> (h - approxH - dp(120)).coerceAtLeast(dp(96))
+        }
+        return x to y
+    }
+
+    private fun clampCoordinates(x: Int, y: Int): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val maxX = (metrics.widthPixels - dp(104)).coerceAtLeast(0)
+        val maxY = (metrics.heightPixels - dp(136)).coerceAtLeast(0)
+        return x.coerceIn(0, maxX) to y.coerceIn(dp(24), maxY)
     }
 
     private fun roundedRect(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable {

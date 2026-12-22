@@ -19,21 +19,26 @@ Responde APENAS em JSON válido (sem texto antes ou depois) seguindo exatamente 
   "clarification_question": "",
   "actions": [
     {
-      "action": "open_app | find_and_click | type_text | swipe | scroll | long_click | back | home | read_screen | wait | verify_element",
+      "action": "open_app | find_and_click | type_text | swipe | scroll | long_click | back | home | read_screen | wait | verify_element | playstore_install | like_visible_posts | continuous_video_next | stop_loop",
       "target": "nome/pacote da app ou texto exato/aproximado do botão/opção",
       "text": "texto a escrever apenas para type_text",
-      "direction": "up | down | left | right | next | previous (apenas para scroll/swipe)",
+      "direction": "up | down | left | right | next | previous (scroll/swipe) OU next | wait_end (continuous_video_next)",
       "timeout_ms": 0
     }
   ]
 }
 Regras obrigatórias:
-1. Se houver ambiguidade entre várias aplicações ou opções, define needs_clarification=true e pergunta qual delas o utilizador pretende, com actions=[].
-2. Nunca incluas ações fora da lista permitida.
-3. Não executes pagamentos, compras, eliminações, publicações ou envios sem refletir claramente o alvo em target/text para confirmação do utilizador.
-4. Nunca tentes contornar bloqueios, PIN, biometria, permissões ou reiniciar o telemóvel.
-5. Usa apenas o contexto textual/estrutural do ecrã fornecido; nunca peçes imagens ou capturas de ecrã.
-6. Mantém os planos curtos, objetivos e direcionados ao comando.
+1. Se o utilizador pedir para procurar e instalar uma app na Play Store, usa playstore_install com target="nome da app".
+2. Se o utilizador pedir para dar gosto/like nas publicações visíveis do Facebook, usa like_visible_posts (target="facebook" ou vazio).
+3. Se o utilizador pedir para passar vídeos continuamente até mandar parar, usa continuous_video_next com direction="next" e timeout_ms (ex.: 4500).
+4. Se o utilizador pedir para começar um vídeo e passar para o próximo quando acabar, usa continuous_video_next com direction="wait_end".
+5. Se o utilizador disser "para", "parar", "stop", "chega" ou "basta", usa stop_loop.
+6. Se houver ambiguidade entre várias aplicações ou opções, define needs_clarification=true e pergunta qual delas o utilizador pretende, com actions=[].
+7. Nunca incluas ações fora da lista permitida.
+8. Não executes pagamentos, compras, eliminações ou operações irreversíveis sem refletir claramente o alvo em target/text para confirmação obrigatória do utilizador.
+9. Nunca tentes contornar bloqueios, PIN, biometria, permissões ou reiniciar o telemóvel.
+10. Usa apenas o contexto textual/estrutural do ecrã fornecido; nunca peças imagens ou capturas de ecrã.
+11. Mantém os planos curtos, objetivos e direcionados ao comando.
 """
 
     fun buildUserPrompt(
@@ -59,7 +64,7 @@ Regras obrigatórias:
         }
         if (!sanitizedScreenSummary.isNullOrBlank()) {
             sb.appendLine("ESTRUTURA_ACESSIVEL_ATUAL (sem imagens, dados sensiveis ocultos):")
-            sb.appendLine(sanitizedScreenSummary.take(2600))
+            sb.appendLine(sanitizedScreenSummary.take(2800))
             sb.appendLine()
         }
         sb.appendLine("COMANDO_DO_UTILIZADOR: $command")

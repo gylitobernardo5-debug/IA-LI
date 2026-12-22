@@ -12,6 +12,7 @@ import com.example.iaii.storage.IaIiDatabase
 import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.storage.SecureKeyRepository
 import com.example.iaii.voice.SpeechOutputManager
+import com.example.iaii.voice.VoiceEvent
 import com.example.iaii.voice.VoiceRecognizerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,11 @@ class AppContainer(context: Context) {
     val database: IaIiDatabase = IaIiDatabase.getInstance(appContext)
     val secureKeyRepository = SecureKeyRepository(appContext)
     val preferencesRepository = PreferencesRepository(appContext)
-    val engineRegistry = EngineRegistry(database.engineConfigDao(), secureKeyRepository)
+    val engineRegistry = EngineRegistry(
+        dao = database.engineConfigDao(),
+        keyRepository = secureKeyRepository,
+        modelCatalogDao = database.modelCatalogDao()
+    )
     val appDiscoveryManager = AppDiscoveryManager(appContext, database.appIndexDao())
     val diagnosticsManager = DiagnosticsManager(appContext)
     val commandQueue = CommandQueue()
@@ -60,14 +65,14 @@ class AppContainer(context: Context) {
         appScope.launch {
             voiceRecognizerManager.state.collect { event ->
                 when (event) {
-                    is com.example.iaii.voice.VoiceEvent.Listening ->
+                    is VoiceEvent.Listening ->
                         executionCoordinator.setListeningState(true)
-                    is com.example.iaii.voice.VoiceEvent.Partial ->
+                    is VoiceEvent.Partial ->
                         executionCoordinator.setListeningState(true, event.text)
-                    is com.example.iaii.voice.VoiceEvent.Error ->
+                    is VoiceEvent.Error ->
                         executionCoordinator.setVoiceError(event.message)
-                    com.example.iaii.voice.VoiceEvent.Idle,
-                    is com.example.iaii.voice.VoiceEvent.Final -> Unit
+                    VoiceEvent.Idle,
+                    is VoiceEvent.Final -> Unit
                 }
             }
         }

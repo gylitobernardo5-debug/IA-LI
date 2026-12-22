@@ -9,6 +9,7 @@ import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
 import com.example.iaii.navigation.NavigationDecision
 import com.example.iaii.navigation.SmartNavigator
+import com.example.iaii.navigation.SmartWorkflows
 import com.example.iaii.storage.CommandLogDao
 import com.example.iaii.storage.CommandLogEntity
 import com.example.iaii.storage.ErrorLogDao
@@ -34,12 +35,14 @@ data class AssistantSnapshotUi(
     val activeEngineLabel: String = "",
     val activeNotice: String? = null,
     val pendingConfirmation: PendingConfirmation? = null,
-    val queuedCount: Int = 0
+    val queuedCount: Int = 0,
+    val isContinuousLoopActive: Boolean = false
 )
 
 /**
  * Coordena o ciclo completo:
- * VOZ/TEXTO -> FILA -> CONTEXTO -> PLANO -> VALIDAÇÃO -> SEGURANÇA -> EXECUÇÃO -> VERIFICAÇÃO -> PRONTO.
+ * VOZ/TEXTO -> FILA -> (PARAR prioritário) -> CONTEXTO -> PLANO -> VALIDAÇÃO -> SEGURANÇA
+ * -> EXECUÇÃO (incluindo workflows Play Store, Likes Facebook, Vídeos contínuos) -> PRONTO.
  */
 class ExecutionCoordinator(
     private val aiRepository: AiRepository,
@@ -51,6 +54,7 @@ class ExecutionCoordinator(
     private val speechOutputManager: SpeechOutputManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val smartWorkflows = SmartWorkflows(appDiscoveryManager)
     private var executionJob: Job? = null
     private val conversationHistory = ArrayDeque<ChatTurn>()
     private var remainingActions: ArrayDeque<PlannedAction> = ArrayDeque()
@@ -67,11 +71,15 @@ class ExecutionCoordinator(
         val clean = commandText.trim()
         if (clean.isEmpty()) return
 
+        // Prioridade máxima: comando de paragem interrompe imediatamente loops contínuos e fila.
+        if (SmartWorkflows.isEmergencyStopPhrase(clean)) {
+            emergencyStop("Comando de paragem recebido: execução interrompida.")
+            return
+        }
+
         when (val enq = commandQueue.enqueue(clean)) {
             is EnqueueResult.Rejected -> {
-                _uiState.value = _uiState.value.copy(
-                    statusMessage = enq.reason
-                )
+                _uiState.value = _uiState.value.copy(statusMessage = enq.reason)
             }
             is EnqueueResult.Added -> {
                 _uiState.value = _uiState.value.copy(
@@ -133,7 +141,8 @@ class ExecutionCoordinator(
             state = AssistantState.READY,
             statusMessage = msg,
             lastReply = msg,
-            queuedCount = commandQueue.size()
+            queuedCount = commandQueue.size(),
+            isContinuousLoopActive = false
         )
         processNextInQueue()
     }
@@ -148,12 +157,13 @@ class ExecutionCoordinator(
             state = AssistantState.READY,
             statusMessage = "Operação cancelada. Pronto.",
             pendingConfirmation = null,
-            queuedCount = commandQueue.size()
+            queuedCount = commandQueue.size(),
+            isContinuousLoopActive = false
         )
         speechOutputManager?.stop()
     }
 
-    fun emergencyStop() {
+    fun emergencyStop(customMessage: String = "Paragem de emergência executada. Fila limpa.") {
         executionJob?.cancel()
         executionJob = null
         remainingActions.clear()
@@ -161,30 +171,44 @@ class ExecutionCoordinator(
         speechOutputManager?.stop()
         _uiState.value = _uiState.value.copy(
             state = AssistantState.READY,
-            statusMessage = "Paragem de emergência executada. Fila limpa.",
+            statusMessage = customMessage,
+            lastReply = customMessage,
             pendingConfirmation = null,
-            queuedCount = 0
+            queuedCount = 0,
+            isContinuousLoopActive = false
         )
     }
 
     fun setListeningState(active: Boolean, partialText: String = "") {
-        if (executionJob?.isActive == true && active) {
+        // Se um loop contínuo estiver ativo e o utilizador começar a ouvir, permite dizer PARAR sem matar
+        // antes do reconhecimento; só cancela execuções normais ao iniciar nova escuta.
+        if (executionJob?.isActive == true && active && !_uiState.value.isContinuousLoopActive) {
             cancelCurrent()
         }
         val nextState = if (active) AssistantState.LISTENING else AssistantState.READY
-        commandQueue.setState(nextState)
+        if (!_uiState.value.isContinuousLoopActive) {
+            commandQueue.setState(nextState)
+        }
         _uiState.value = _uiState.value.copy(
-            state = nextState,
+            state = if (_uiState.value.isContinuousLoopActive && active) AssistantState.LISTENING else nextState,
             lastTranscript = if (partialText.isNotBlank()) partialText else _uiState.value.lastTranscript,
             statusMessage = if (active) {
                 if (partialText.isNotBlank()) "A ouvir: $partialText" else "A ouvir em Português..."
             } else {
-                "Pronto para receber comandos por voz ou texto."
+                if (_uiState.value.isContinuousLoopActive) {
+                    "Loop de vídeos ativo — diz PARAR para interromper."
+                } else {
+                    "Pronto para receber comandos por voz ou texto."
+                }
             }
         )
     }
 
     fun setVoiceError(message: String) {
+        if (_uiState.value.isContinuousLoopActive) {
+            _uiState.value = _uiState.value.copy(statusMessage = message)
+            return
+        }
         commandQueue.setState(AssistantState.ERROR)
         _uiState.value = _uiState.value.copy(
             state = AssistantState.ERROR,
@@ -197,7 +221,8 @@ class ExecutionCoordinator(
             commandQueue.setState(AssistantState.READY)
             _uiState.value = _uiState.value.copy(
                 state = AssistantState.READY,
-                queuedCount = 0
+                queuedCount = 0,
+                isContinuousLoopActive = false
             )
             return
         }
@@ -278,12 +303,26 @@ class ExecutionCoordinator(
     }
 
     private suspend fun continueRemainingActions() {
-        val enforceConfirm = preferencesRepository.settings.value.requireConfirmationForSensitive
+        val currentSettings = preferencesRepository.settings.value
+        val enforceConfirm = currentSettings.requireConfirmationForSensitive
+        val autonomousMode = currentSettings.autonomousMode
         val screenContext = IaIiAccessibilityService.currentSnapshot.value?.toCompactTextSummary(20).orEmpty()
 
         while (remainingActions.isNotEmpty()) {
             val action = remainingActions.removeFirst()
-            when (val validation = ActionValidator.validate(action, screenContext, enforceConfirm)) {
+            if (action.action == ActionType.STOP_LOOP) {
+                emergencyStop("Execução contínua interrompida.")
+                return
+            }
+
+            when (
+                val validation = ActionValidator.validate(
+                    action = action,
+                    screenContext = screenContext,
+                    enforceConfirmation = enforceConfirm,
+                    autonomousMode = autonomousMode
+                )
+            ) {
                 is ActionValidationResult.Rejected -> {
                     handleFailure("Ação bloqueada por segurança: ${validation.reason}")
                     return
@@ -309,7 +348,7 @@ class ExecutionCoordinator(
                     currentExecutedCount++
                     commandQueue.setState(AssistantState.VERIFYING)
                     updateStatus(result)
-                    delay(280L)
+                    delay(260L)
                 }
             }
         }
@@ -325,11 +364,8 @@ class ExecutionCoordinator(
                 when (val match = AppFuzzyMatcher.resolve(action.target, apps)) {
                     is AppMatchResult.Exact -> {
                         val launched = appDiscoveryManager.launchApp(match.app.packageName)
-                        if (launched) {
-                            "Aplicação aberta: ${match.app.label}."
-                        } else {
-                            "Não foi possível abrir ${match.app.label}."
-                        }
+                        if (launched) "Aplicação aberta: ${match.app.label}."
+                        else "Não foi possível abrir ${match.app.label}."
                     }
                     is AppMatchResult.Ambiguous -> {
                         val names = match.candidates.joinToString(", ") { it.label }
@@ -353,8 +389,11 @@ class ExecutionCoordinator(
             }
             ActionType.LONG_CLICK -> {
                 if (service == null) "Serviço de Acessibilidade desativado."
-                else if (service.findAndClick(action.target, longClick = true)) "Toque longo executado em \"${action.target}\"."
-                else "Não encontrei \"${action.target}\" para toque longo."
+                else if (service.findAndClickWithFallback(action.target, longClick = true)) {
+                    "Toque longo executado em \"${action.target}\"."
+                } else {
+                    "Não encontrei \"${action.target}\" para toque longo."
+                }
             }
             ActionType.TYPE_TEXT -> {
                 if (service == null) "Serviço de Acessibilidade desativado."
@@ -397,6 +436,35 @@ class ExecutionCoordinator(
                 if (found) "Elemento \"${action.target}\" verificado."
                 else "Elemento \"${action.target}\" não visível neste momento."
             }
+            ActionType.PLAYSTORE_INSTALL -> {
+                val outcome = smartWorkflows.runPlayStoreInstall(action.target) { updateStatus(it) }
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                outcome.message
+            }
+            ActionType.LIKE_VISIBLE_POSTS -> {
+                val outcome = smartWorkflows.runFacebookLikeVisible(maxLikes = 5) { updateStatus(it) }
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                outcome.message
+            }
+            ActionType.CONTINUOUS_VIDEO_NEXT -> {
+                _uiState.value = _uiState.value.copy(isContinuousLoopActive = true)
+                val interval = if (action.timeoutMs > 0L) action.timeoutMs else 4500L
+                val outcome = try {
+                    smartWorkflows.runContinuousVideoLoop(
+                        mode = action.direction.ifBlank { "next" },
+                        intervalMs = interval,
+                        onStatus = { updateStatus(it) }
+                    )
+                } finally {
+                    _uiState.value = _uiState.value.copy(isContinuousLoopActive = false)
+                }
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                outcome.message
+            }
+            ActionType.STOP_LOOP -> {
+                _uiState.value = _uiState.value.copy(isContinuousLoopActive = false)
+                "Loop interrompido."
+            }
         }
     }
 
@@ -404,13 +472,19 @@ class ExecutionCoordinator(
         service: IaIiAccessibilityService,
         target: String
     ): Boolean {
-        if (service.findAndClick(target)) return true
+        val normTarget = target.trim().lowercase()
+        if (normTarget in setOf("pesquisar", "search", "procurar", "lupa")) {
+            if (service.findAndClickSearch()) return true
+        }
+        if (service.findAndClickWithFallback(target)) return true
+
         val navigator = SmartNavigator(maxSteps = preferencesRepository.settings.value.maxNavigationSteps)
         while (true) {
             val snapshot = service.captureCurrentSnapshot() ?: return false
             when (val decision = navigator.decideNext(snapshot, target)) {
                 is NavigationDecision.Found -> {
-                    return service.findAndClick(decision.element.displayLabel.ifBlank { target })
+                    val label = decision.element.displayLabel.ifBlank { target }
+                    return service.findAndClickWithFallback(label)
                 }
                 is NavigationDecision.Scroll -> {
                     updateStatus(decision.reason)
@@ -420,7 +494,7 @@ class ExecutionCoordinator(
                 }
                 is NavigationDecision.SwitchTab -> {
                     updateStatus(decision.reason)
-                    service.findAndClick(decision.label)
+                    service.findAndClickWithFallback(decision.label)
                     delay(350L)
                 }
                 is NavigationDecision.Exhausted -> {
@@ -447,7 +521,8 @@ class ExecutionCoordinator(
         _uiState.value = _uiState.value.copy(
             state = AssistantState.READY,
             statusMessage = summary,
-            queuedCount = commandQueue.size()
+            queuedCount = commandQueue.size(),
+            isContinuousLoopActive = false
         )
         processNextInQueue()
     }
@@ -476,7 +551,8 @@ class ExecutionCoordinator(
             state = AssistantState.ERROR,
             statusMessage = message,
             lastReply = message,
-            queuedCount = commandQueue.size()
+            queuedCount = commandQueue.size(),
+            isContinuousLoopActive = false
         )
         commandQueue.completeActive()
     }

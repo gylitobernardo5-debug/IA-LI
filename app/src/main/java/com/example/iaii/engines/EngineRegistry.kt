@@ -2,18 +2,20 @@ package com.example.iaii.engines
 
 import com.example.iaii.storage.EngineConfigDao
 import com.example.iaii.storage.EngineConfigEntity
+import com.example.iaii.storage.ModelCatalogDao
+import com.example.iaii.storage.ModelCatalogEntity
 import com.example.iaii.storage.SecureKeyRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 /**
- * Regista e gere fornecedores de IA de forma modular.
- * Novos fornecedores compatíveis podem ser adicionados em tempo de execução
- * sem reconstruir a arquitetura.
+ * Regista e gere fornecedores de IA e o catálogo persistente de TODOS os modelos
+ * descobertos e respetivos resultados de teste individuais.
  */
 class EngineRegistry(
     private val dao: EngineConfigDao,
-    private val keyRepository: SecureKeyRepository
+    private val keyRepository: SecureKeyRepository,
+    private val modelCatalogDao: ModelCatalogDao? = null
 ) {
     private val providers: Map<EngineType, AiEngineProvider> = mapOf(
         EngineType.GOOGLE_GEMINI to GeminiDirectEngine(),
@@ -34,14 +36,74 @@ class EngineRegistry(
         }
     }
 
+    fun observeModelCatalog(): Flow<Map<String, List<ModelCatalogItem>>> {
+        val catalogDao = modelCatalogDao ?: return kotlinx.coroutines.flow.flowOf(emptyMap())
+        return catalogDao.observeAll().map { entities ->
+            entities.map { it.toDomain() }.groupBy { it.engineId }
+        }
+    }
+
     suspend fun getAllConfigs(): List<EngineConfig> {
         return dao.getAll().map { it.toDomain() }
+    }
+
+    suspend fun getCatalogForEngine(engineId: String): List<ModelCatalogItem> {
+        return modelCatalogDao?.getForEngine(engineId)?.map { it.toDomain() } ?: emptyList()
+    }
+
+    suspend fun saveDiscoveredModels(engineId: String, discovered: List<DiscoveredModel>) {
+        val catalogDao = modelCatalogDao ?: return
+        val existingMap = catalogDao.getForEngine(engineId).associateBy { it.modelId }
+        val updated = discovered.map { d ->
+            val prev = existingMap[d.modelId]
+            val initialStatus = if (!d.supportsGeneration) {
+                ModelHealthStatus.INCOMPATIBLE.name
+            } else {
+                prev?.status ?: ModelHealthStatus.UNKNOWN.name
+            }
+            ModelCatalogEntity(
+                engineId = engineId,
+                modelId = d.modelId,
+                status = initialStatus,
+                latencyMs = prev?.latencyMs ?: 0L,
+                errorMessage = if (!d.supportsGeneration) "Modelo não indicado para geração de texto." else prev?.errorMessage.orEmpty(),
+                lastTestedMs = prev?.lastTestedMs ?: 0L,
+                supportsGeneration = d.supportsGeneration,
+                cooldownUntilMs = prev?.cooldownUntilMs ?: 0L
+            )
+        }
+        if (updated.isNotEmpty()) {
+            catalogDao.upsertAll(updated)
+        }
+    }
+
+    suspend fun updateModelHealth(
+        engineId: String,
+        modelId: String,
+        status: ModelHealthStatus,
+        latencyMs: Long,
+        errorMessage: String = "",
+        cooldownUntilMs: Long = 0L
+    ) {
+        val catalogDao = modelCatalogDao ?: return
+        val existing = catalogDao.getOne(engineId, modelId)
+        catalogDao.upsert(
+            ModelCatalogEntity(
+                engineId = engineId,
+                modelId = modelId,
+                status = status.name,
+                latencyMs = latencyMs,
+                errorMessage = errorMessage.take(220),
+                lastTestedMs = if (status == ModelHealthStatus.TESTING) existing?.lastTestedMs ?: 0L else System.currentTimeMillis(),
+                supportsGeneration = existing?.supportsGeneration ?: (status != ModelHealthStatus.INCOMPATIBLE),
+                cooldownUntilMs = cooldownUntilMs
+            )
+        )
     }
 
     suspend fun ensureDefaultsSeeded() {
         val existing = dao.getAll()
         if (existing.isNotEmpty()) {
-            // Migração automática caso exista um registo antigo do adaptador Firebase
             val legacy = existing.firstOrNull {
                 it.id == "gemini_firebase" || it.engineType == "GEMINI_FIREBASE_PLACEHOLDER"
             }
@@ -57,10 +119,7 @@ class EngineRegistry(
                             legacy.selectedModel
                         },
                         priority = 1,
-                        lastStatus = if (keyRepository.hasApiKey(legacy.id)) legacy.lastStatus else "Sem chave",
-                        availableModelsCsv = legacy.availableModelsCsv.ifBlank {
-                            "gemini-2.5-flash,gemini-2.5-pro,gemini-2.5-flash-lite"
-                        }
+                        lastStatus = if (keyRepository.hasApiKey(legacy.id)) legacy.lastStatus else "Sem chave"
                     )
                 )
             }
@@ -79,7 +138,7 @@ class EngineRegistry(
                 lastLatencyMs = 0L,
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
-                availableModelsCsv = "gemini-2.5-flash,gemini-2.5-pro,gemini-2.5-flash-lite"
+                availableModelsCsv = ""
             ),
             EngineConfigEntity(
                 id = "groq",
@@ -88,12 +147,12 @@ class EngineRegistry(
                 baseUrl = EngineType.GROQ.defaultBaseUrl,
                 selectedModel = EngineType.GROQ.defaultModel,
                 enabled = true,
-                priority = 1,
+                priority = 2,
                 lastStatus = "Sem chave",
                 lastLatencyMs = 0L,
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
-                availableModelsCsv = "llama-3.3-70b-versatile,llama-3.1-8b-instant"
+                availableModelsCsv = ""
             ),
             EngineConfigEntity(
                 id = "cerebras",
@@ -102,12 +161,12 @@ class EngineRegistry(
                 baseUrl = EngineType.CEREBRAS.defaultBaseUrl,
                 selectedModel = EngineType.CEREBRAS.defaultModel,
                 enabled = true,
-                priority = 2,
+                priority = 3,
                 lastStatus = "Sem chave",
                 lastLatencyMs = 0L,
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
-                availableModelsCsv = "llama3.1-8b,llama-3.3-70b"
+                availableModelsCsv = ""
             ),
             EngineConfigEntity(
                 id = "openrouter",
@@ -116,12 +175,12 @@ class EngineRegistry(
                 baseUrl = EngineType.OPENROUTER.defaultBaseUrl,
                 selectedModel = EngineType.OPENROUTER.defaultModel,
                 enabled = true,
-                priority = 3,
+                priority = 4,
                 lastStatus = "Sem chave",
                 lastLatencyMs = 0L,
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
-                availableModelsCsv = "meta-llama/llama-3.3-70b-instruct,mistralai/mistral-7b-instruct"
+                availableModelsCsv = ""
             ),
             EngineConfigEntity(
                 id = "huggingface",
@@ -130,12 +189,12 @@ class EngineRegistry(
                 baseUrl = EngineType.HUGGINGFACE.defaultBaseUrl,
                 selectedModel = EngineType.HUGGINGFACE.defaultModel,
                 enabled = true,
-                priority = 4,
+                priority = 5,
                 lastStatus = "Sem chave",
                 lastLatencyMs = 0L,
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
-                availableModelsCsv = "meta-llama/Llama-3.1-8B-Instruct,Qwen/Qwen2.5-7B-Instruct"
+                availableModelsCsv = ""
             )
         )
         dao.upsertAll(defaults)
@@ -172,6 +231,7 @@ class EngineRegistry(
     suspend fun deleteCustomEngine(id: String) {
         if (!id.startsWith("custom_")) return
         keyRepository.removeApiKey(id)
+        modelCatalogDao?.deleteForEngine(id)
         dao.deleteById(id)
     }
 
@@ -182,7 +242,10 @@ class EngineRegistry(
     }
 
     private fun EngineConfigEntity.toDomain(): EngineConfig {
-        val type = EngineType.entries.firstOrNull { it.name == engineType } ?: EngineType.CUSTOM_OPENAI
+        val type = when (engineType) {
+            "GEMINI_FIREBASE_PLACEHOLDER" -> EngineType.GOOGLE_GEMINI
+            else -> EngineType.entries.firstOrNull { it.name == engineType } ?: EngineType.CUSTOM_OPENAI
+        }
         val hasKey = if (type.requiresUserKey) keyRepository.hasApiKey(id) else false
         return EngineConfig(
             id = id,
@@ -215,5 +278,16 @@ class EngineRegistry(
         lastCheckedMs = lastCheckedMs,
         cooldownUntilMs = cooldownUntilMs,
         availableModelsCsv = availableModels.joinToString(",")
+    )
+
+    private fun ModelCatalogEntity.toDomain(): ModelCatalogItem = ModelCatalogItem(
+        engineId = engineId,
+        modelId = modelId,
+        status = ModelHealthStatus.entries.firstOrNull { it.name == status } ?: ModelHealthStatus.UNKNOWN,
+        latencyMs = latencyMs,
+        errorMessage = errorMessage,
+        lastTestedMs = lastTestedMs,
+        supportsGeneration = supportsGeneration,
+        cooldownUntilMs = cooldownUntilMs
     )
 }

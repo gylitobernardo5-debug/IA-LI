@@ -23,7 +23,11 @@ enum class ActionType(val wireName: String) {
     HOME("home"),
     READ_SCREEN("read_screen"),
     WAIT("wait"),
-    VERIFY_ELEMENT("verify_element");
+    VERIFY_ELEMENT("verify_element"),
+    PLAYSTORE_INSTALL("playstore_install"),
+    LIKE_VISIBLE_POSTS("like_visible_posts"),
+    CONTINUOUS_VIDEO_NEXT("continuous_video_next"),
+    STOP_LOOP("stop_loop");
 
     companion object {
         fun fromWireName(value: String): ActionType? {

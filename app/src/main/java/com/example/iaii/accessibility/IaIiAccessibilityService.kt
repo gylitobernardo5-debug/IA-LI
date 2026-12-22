@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -39,9 +40,7 @@ class IaIiAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() {
-        // Interrupção normal pelo sistema Android
-    }
+    override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
@@ -66,29 +65,103 @@ class IaIiAccessibilityService : AccessibilityService() {
 
     fun findAndClick(target: String, longClick: Boolean = false): Boolean {
         val root = rootInActiveWindow ?: return false
-        val normalizedTarget = target.trim().lowercase()
+        val normalizedTarget = ScreenElement.normalizeToken(target)
         if (normalizedTarget.isEmpty()) return false
 
         val node = findMatchingNode(root, normalizedTarget) ?: return false
-        var cursor: AccessibilityNodeInfo? = node
-        val actionId = if (longClick) {
-            AccessibilityNodeInfo.ACTION_LONG_CLICK
-        } else {
-            AccessibilityNodeInfo.ACTION_CLICK
+        return clickNodeOrParent(node, longClick)
+    }
+
+    suspend fun clickElementBounds(bounds: ScreenBounds, longPress: Boolean = false): Boolean {
+        if (bounds.width <= 0 || bounds.height <= 0) return false
+        val cx = bounds.centerX.toFloat().coerceAtLeast(1f)
+        val cy = bounds.centerY.toFloat().coerceAtLeast(1f)
+        val path = Path().apply { moveTo(cx, cy) }
+        val duration = if (longPress) 550L else 60L
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
+            .build()
+        return dispatchGestureSuspend(gesture)
+    }
+
+    suspend fun findAndClickWithFallback(target: String, longClick: Boolean = false): Boolean {
+        if (findAndClick(target, longClick)) return true
+        val snapshot = captureCurrentSnapshot() ?: return false
+        val norm = ScreenElement.normalizeToken(target)
+        val match = snapshot.elements.firstOrNull {
+            ScreenElement.normalizeToken(it.displayLabel) == norm
+        } ?: snapshot.elements.firstOrNull {
+            ScreenElement.normalizeToken(it.displayLabel).contains(norm) ||
+                ScreenElement.normalizeToken(it.viewId).contains(norm)
+        } ?: return false
+        return clickElementBounds(match.bounds, longClick)
+    }
+
+    /**
+     * Procura ícones ou campos de pesquisa (incluindo lupa sem texto) e clica no primeiro válido.
+     */
+    suspend fun findAndClickSearch(): Boolean {
+        val snapshot = captureCurrentSnapshot() ?: return false
+        val editableSearch = snapshot.elements.firstOrNull { it.isEditable && it.isSearchControl }
+        if (editableSearch != null) {
+            if (clickElementByBoundsOrLabel(editableSearch)) return true
         }
-        while (cursor != null) {
-            val isCapable = if (longClick) cursor.isLongClickable else cursor.isClickable
-            if (isCapable && cursor.performAction(actionId)) {
+        val searchIcon = snapshot.elements.firstOrNull { it.isSearchControl }
+        if (searchIcon != null) {
+            if (clickElementByBoundsOrLabel(searchIcon)) return true
+        }
+        return false
+    }
+
+    /**
+     * Devolve botões de gosto/like visíveis e indica se já estão ativos.
+     */
+    fun findLikeButtons(): List<ScreenElement> {
+        val snapshot = captureCurrentSnapshot() ?: return emptyList()
+        return snapshot.elements.filter { it.isLikeButton }
+    }
+
+    /**
+     * Procura o botão "Instalar" / "Install" / "Obter" na página da aplicação.
+     */
+    fun findInstallButton(): ScreenElement? {
+        val snapshot = captureCurrentSnapshot() ?: return null
+        return snapshot.elements.firstOrNull { it.isInstallButton }
+    }
+
+    /**
+     * Submete pesquisa através da ação IME ENTER (API 30+) ou clicando num botão de pesquisa.
+     */
+    suspend fun performImeSearch(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = findFocusedEditableNode(root) ?: findFirstEditableNode(root)
+        if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
                 return true
             }
-            cursor = cursor.parent
         }
-        return node.performAction(actionId)
+        // Fallback: procura botão "Pesquisar" / "Search" / "Ir"
+        val searchLabels = listOf("pesquisar", "search", "procurar", "ir", "go")
+        for (label in searchLabels) {
+            if (findAndClick(label)) return true
+        }
+        return false
+    }
+
+    /**
+     * Avança para o próximo vídeo (scroll vertical ou gesto swipe para cima).
+     */
+    suspend fun findNextVideo(): Boolean {
+        return if (scroll("down")) {
+            true
+        } else {
+            performSwipe("down")
+        }
     }
 
     fun typeText(target: String, text: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val normalizedTarget = target.trim().lowercase()
+        val normalizedTarget = ScreenElement.normalizeToken(target)
         val editableNode = if (normalizedTarget.isBlank()) {
             findFocusedEditableNode(root) ?: findFirstEditableNode(root)
         } else {
@@ -120,11 +193,11 @@ class IaIiAccessibilityService : AccessibilityService() {
         val w = metrics.widthPixels.toFloat()
         val h = metrics.heightPixels.toFloat()
         val (startX, startY, endX, endY) = when (direction.lowercase()) {
-            "down", "baixo" -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
-            "up", "cima" -> listOf(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f)
-            "right", "direita", "next", "seguinte" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
-            "left", "esquerda", "previous", "anterior" -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
-            else -> listOf(w * 0.5f, h * 0.7f, w * 0.5f, h * 0.3f)
+            "down", "baixo" -> listOf(w * 0.5f, h * 0.74f, w * 0.5f, h * 0.24f)
+            "up", "cima" -> listOf(w * 0.5f, h * 0.26f, w * 0.5f, h * 0.76f)
+            "right", "direita", "next", "seguinte" -> listOf(w * 0.84f, h * 0.5f, w * 0.16f, h * 0.5f)
+            "left", "esquerda", "previous", "anterior" -> listOf(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f)
+            else -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
         }
 
         val path = Path().apply {
@@ -132,9 +205,39 @@ class IaIiAccessibilityService : AccessibilityService() {
             lineTo(endX, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
             .build()
 
+        return dispatchGestureSuspend(gesture)
+    }
+
+    fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+
+    private suspend fun clickElementByBoundsOrLabel(element: ScreenElement): Boolean {
+        val label = element.text.ifBlank { element.contentDescription }
+        if (label.isNotBlank() && findAndClick(label)) return true
+        return clickElementBounds(element.bounds)
+    }
+
+    private fun clickNodeOrParent(node: AccessibilityNodeInfo, longClick: Boolean): Boolean {
+        var cursor: AccessibilityNodeInfo? = node
+        val actionId = if (longClick) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
+        }
+        while (cursor != null) {
+            val isCapable = if (longClick) cursor.isLongClickable else cursor.isClickable
+            if (isCapable && cursor.performAction(actionId)) {
+                return true
+            }
+            cursor = cursor.parent
+        }
+        return node.performAction(actionId)
+    }
+
+    private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {
         return suspendCancellableCoroutine { cont ->
             val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
@@ -151,18 +254,15 @@ class IaIiAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
-    fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
-
     private fun findMatchingNode(root: AccessibilityNodeInfo, targetLower: String): AccessibilityNodeInfo? {
         var partialMatch: AccessibilityNodeInfo? = null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         while (queue.isNotEmpty()) {
             val node = queue.removeFirst()
-            val text = node.text?.toString().orEmpty().lowercase()
-            val desc = node.contentDescription?.toString().orEmpty().lowercase()
-            val viewId = node.viewIdResourceName.orEmpty().lowercase()
+            val text = ScreenElement.normalizeToken(node.text?.toString().orEmpty())
+            val desc = ScreenElement.normalizeToken(node.contentDescription?.toString().orEmpty())
+            val viewId = ScreenElement.normalizeToken(node.viewIdResourceName.orEmpty())
             if (text == targetLower || desc == targetLower) {
                 return node
             }

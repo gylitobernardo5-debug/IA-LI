@@ -49,6 +49,18 @@ data class EngineConfigEntity(
     val availableModelsCsv: String
 )
 
+@Entity(tableName = "model_catalog", primaryKeys = ["engineId", "modelId"])
+data class ModelCatalogEntity(
+    val engineId: String,
+    val modelId: String,
+    val status: String,
+    val latencyMs: Long,
+    val errorMessage: String,
+    val lastTestedMs: Long,
+    val supportsGeneration: Boolean,
+    val cooldownUntilMs: Long
+)
+
 @Entity(tableName = "error_logs")
 data class ErrorLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -110,6 +122,27 @@ interface EngineConfigDao {
 }
 
 @Dao
+interface ModelCatalogDao {
+    @Query("SELECT * FROM model_catalog ORDER BY engineId ASC, CASE status WHEN 'FUNCTIONAL' THEN 0 WHEN 'TESTING' THEN 1 WHEN 'UNKNOWN' THEN 2 WHEN 'QUOTA_EXHAUSTED' THEN 3 WHEN 'UNAVAILABLE' THEN 4 WHEN 'API_KEY_ERROR' THEN 5 ELSE 6 END, latencyMs ASC, modelId ASC")
+    fun observeAll(): Flow<List<ModelCatalogEntity>>
+
+    @Query("SELECT * FROM model_catalog WHERE engineId = :engineId ORDER BY modelId ASC")
+    suspend fun getForEngine(engineId: String): List<ModelCatalogEntity>
+
+    @Query("SELECT * FROM model_catalog WHERE engineId = :engineId AND modelId = :modelId LIMIT 1")
+    suspend fun getOne(engineId: String, modelId: String): ModelCatalogEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: ModelCatalogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<ModelCatalogEntity>)
+
+    @Query("DELETE FROM model_catalog WHERE engineId = :engineId")
+    suspend fun deleteForEngine(engineId: String)
+}
+
+@Dao
 interface ErrorLogDao {
     @Query("SELECT * FROM error_logs ORDER BY timestampMs DESC LIMIT 100")
     fun observeRecent(): Flow<List<ErrorLogEntity>>
@@ -126,15 +159,17 @@ interface ErrorLogDao {
         AppIndexEntity::class,
         CommandLogEntity::class,
         EngineConfigEntity::class,
+        ModelCatalogEntity::class,
         ErrorLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class IaIiDatabase : RoomDatabase() {
     abstract fun appIndexDao(): AppIndexDao
     abstract fun commandLogDao(): CommandLogDao
     abstract fun engineConfigDao(): EngineConfigDao
+    abstract fun modelCatalogDao(): ModelCatalogDao
     abstract fun errorLogDao(): ErrorLogDao
 
     companion object {

@@ -22,8 +22,9 @@ data class SafetyAssessment(
 
 /**
  * Classifica o risco de cada ação antes da execução.
- * Bloqueia tentativas de contornar segurança/autenticação e exige confirmação
- * explícita para operações financeiras, destrutivas, publicação ou envio de mensagens.
+ * No modo autónomo, ações rotineiras (incluindo envio de mensagens normais e publicações simples)
+ * podem executar diretamente, enquanto operações críticas (pagamentos, compras, eliminação,
+ * irreversíveis) continuam SEMPRE a exigir confirmação explícita e bypasses permanecem bloqueados.
  */
 object SafetyPolicy {
 
@@ -72,15 +73,16 @@ object SafetyPolicy {
         actionType: String,
         target: String = "",
         text: String = "",
-        screenContext: String = ""
+        screenContext: String = "",
+        autonomousMode: Boolean = false
     ): SafetyAssessment {
         val normalizedAction = normalize(actionType)
         val combined = normalize("$target $text $screenContext")
         val focus = normalize("$target $text")
 
-        // Apenas ações de clique/digitação/toque longo podem disparar riscos sensíveis.
         val isMutatingAction = normalizedAction in setOf(
-            "find_and_click", "type_text", "long_click", "open_app"
+            "find_and_click", "type_text", "long_click", "open_app",
+            "playstore_install", "like_visible_posts"
         )
 
         if (bypassTerms.any { combined.contains(it) && (focus.contains(it) || normalizedAction != "read_screen") }) {
@@ -103,43 +105,51 @@ object SafetyPolicy {
             )
         }
 
-        val checkText = if (normalizedAction == "open_app") focus else focus
+        // Operações sempre protegidas, mesmo em modo autónomo.
         return when {
-            paymentTerms.any { checkText.contains(it) } -> SafetyAssessment(
+            paymentTerms.any { containsTerm(focus, it) } -> SafetyAssessment(
                 allowed = true,
                 requiresConfirmation = true,
                 category = RiskCategory.PAYMENT,
                 reason = "Esta ação parece envolver um pagamento ou transferência. Confirma antes de prosseguir."
             )
-            purchaseTerms.any { checkText.contains(it) } -> SafetyAssessment(
+            purchaseTerms.any { containsTerm(focus, it) } -> SafetyAssessment(
                 allowed = true,
                 requiresConfirmation = true,
                 category = RiskCategory.PURCHASE,
                 reason = "Esta ação parece efetuar uma compra ou subscrição. Confirma antes de prosseguir."
             )
-            deleteTerms.any { checkText.contains(it) } -> SafetyAssessment(
+            deleteTerms.any { containsTerm(focus, it) } -> SafetyAssessment(
                 allowed = true,
                 requiresConfirmation = true,
                 category = RiskCategory.DELETE,
                 reason = "Esta ação pode apagar ou desinstalar dados. Confirma antes de prosseguir."
             )
-            publishTerms.any { checkText.contains(it) } -> SafetyAssessment(
-                allowed = true,
-                requiresConfirmation = true,
-                category = RiskCategory.PUBLISH,
-                reason = "Esta ação parece publicar conteúdo. Confirma antes de prosseguir."
-            )
-            sendMessageTerms.any { checkText.contains(it) } && normalizedAction != "open_app" -> SafetyAssessment(
-                allowed = true,
-                requiresConfirmation = true,
-                category = RiskCategory.SEND_MESSAGE,
-                reason = "Esta ação parece enviar uma mensagem ou e-mail. Confirma antes de prosseguir."
-            )
-            irreversibleTerms.any { checkText.contains(it) } && normalizedAction != "open_app" -> SafetyAssessment(
+            irreversibleTerms.any { containsTerm(focus, it) } && normalizedAction != "open_app" -> SafetyAssessment(
                 allowed = true,
                 requiresConfirmation = true,
                 category = RiskCategory.IRREVERSIBLE,
                 reason = "Esta ação pode ter efeitos irreversíveis. Confirma antes de prosseguir."
+            )
+            publishTerms.any { containsTerm(focus, it) } -> SafetyAssessment(
+                allowed = true,
+                requiresConfirmation = !autonomousMode,
+                category = RiskCategory.PUBLISH,
+                reason = if (autonomousMode) {
+                    "Modo autónomo ativo: publicação autorizada sem confirmação extra."
+                } else {
+                    "Esta ação parece publicar conteúdo. Confirma antes de prosseguir."
+                }
+            )
+            sendMessageTerms.any { containsTerm(focus, it) } && normalizedAction != "open_app" -> SafetyAssessment(
+                allowed = true,
+                requiresConfirmation = !autonomousMode,
+                category = RiskCategory.SEND_MESSAGE,
+                reason = if (autonomousMode) {
+                    "Modo autónomo ativo: envio de mensagem autorizado sem confirmação extra."
+                } else {
+                    "Esta ação parece enviar uma mensagem ou e-mail. Confirma antes de prosseguir."
+                }
             )
             else -> SafetyAssessment(
                 allowed = true,
@@ -148,6 +158,11 @@ object SafetyPolicy {
                 reason = "Ação validada sem risco crítico detetado."
             )
         }
+    }
+
+    private fun containsTerm(normalizedText: String, term: String): Boolean {
+        val pattern = "\\b${Regex.escape(term)}\\b"
+        return Regex(pattern).containsMatchIn(normalizedText)
     }
 
     fun normalize(value: String): String {

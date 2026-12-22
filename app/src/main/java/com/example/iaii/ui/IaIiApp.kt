@@ -72,6 +72,7 @@ fun IaIiApp(
     val destination by viewModel.currentDestination.collectAsStateWithLifecycle()
     val assistantUi by viewModel.assistantUi.collectAsStateWithLifecycle()
     val engines by viewModel.engines.collectAsStateWithLifecycle()
+    val modelCatalog by viewModel.modelCatalog.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val apps by viewModel.installedApps.collectAsStateWithLifecycle()
     val commandLogs by viewModel.commandLogs.collectAsStateWithLifecycle()
@@ -81,14 +82,16 @@ fun IaIiApp(
     val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
     val engineFeedback by viewModel.engineFeedback.collectAsStateWithLifecycle()
     val testingEngineId by viewModel.testingEngineId.collectAsStateWithLifecycle()
+    val testingSingleModelKey by viewModel.testingSingleModelKey.collectAsStateWithLifecycle()
+    val batchTestProgress by viewModel.batchTestProgress.collectAsStateWithLifecycle()
+    val voiceKeyMasked by viewModel.voiceKeyMasked.collectAsStateWithLifecycle()
+    val testingVoiceEngine by viewModel.testingVoiceEngine.collectAsStateWithLifecycle()
+    val voiceEngineFeedback by viewModel.voiceEngineFeedback.collectAsStateWithLifecycle()
     val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
     val appResolutionNote by viewModel.appResolutionNote.collectAsStateWithLifecycle()
 
-    val hasRealEngineConfigured = engines.any {
-        it.enabled && it.hasApiKey
-    }
+    val hasRealEngineConfigured = engines.any { it.enabled && it.hasApiKey }
 
-    // Retorno consistente para o ecrã principal sem navegação por animações.
     if (destination != AppDestination.ASSISTANT) {
         BackHandler {
             viewModel.navigateTo(AppDestination.ASSISTANT)
@@ -190,6 +193,7 @@ fun IaIiApp(
                             uiState = assistantUi,
                             accessibilityConnected = accessibilityConnected || viewModel.isAccessibilityEnabled(),
                             hasRealEngineConfigured = hasRealEngineConfigured,
+                            autonomousMode = settings.autonomousMode,
                             commandLogs = commandLogs,
                             onStartOrCancelVoice = {
                                 if (!viewModel.isMicrophoneGranted()) {
@@ -198,6 +202,9 @@ fun IaIiApp(
                                     viewModel.startOrCancelVoice()
                                 }
                             },
+                            onFinishVoiceManually = viewModel::finishVoiceManually,
+                            onRepeatLastCommand = viewModel::repeatLastVoiceCommand,
+                            onAutonomousModeChanged = viewModel::setAutonomousMode,
                             onSubmitTextCommand = viewModel::submitTextCommand,
                             onEmergencyStop = viewModel::emergencyStop,
                             onReadScreenNow = viewModel::readAccessibleScreenNow,
@@ -208,8 +215,11 @@ fun IaIiApp(
                         )
                         AppDestination.ENGINES -> EnginesScreen(
                             engines = engines,
+                            modelCatalog = modelCatalog,
                             settings = settings,
                             testingEngineId = testingEngineId,
+                            testingSingleModelKey = testingSingleModelKey,
+                            batchTestProgress = batchTestProgress,
                             feedback = engineFeedback,
                             onAutoSelectChanged = viewModel::setAutoSelectEngine,
                             onAutoFallbackChanged = viewModel::setAutoFallback,
@@ -217,7 +227,11 @@ fun IaIiApp(
                             onToggleEnabled = viewModel::toggleEngineEnabled,
                             onSaveApiKey = viewModel::saveEngineApiKey,
                             onUpdateModel = viewModel::updateEngineModel,
-                            onTestEngine = viewModel::testEngine,
+                            onRefreshCatalog = viewModel::refreshEngineCatalog,
+                            onTestAllModels = viewModel::testAllModels,
+                            onCancelBatchTest = viewModel::cancelBatchModelTest,
+                            onTestSingleModel = viewModel::testSingleModel,
+                            onSelectModel = viewModel::selectEngineModel,
                             onAddCustomEngine = viewModel::addCustomEngine,
                             onDeleteCustomEngine = viewModel::deleteCustomEngine,
                             onDismissFeedback = viewModel::clearEngineFeedback,
@@ -247,6 +261,9 @@ fun IaIiApp(
                             micGranted = viewModel.isMicrophoneGranted(),
                             notificationGranted = viewModel.isNotificationGranted(),
                             overlayRunning = overlayRunning,
+                            voiceKeyMasked = voiceKeyMasked,
+                            testingVoiceEngine = testingVoiceEngine,
+                            voiceEngineFeedback = voiceEngineFeedback,
                             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                             onOpenOverlaySettings = onOpenOverlaySettings,
                             onRequestMicPermission = onRequestMicPermission,
@@ -254,10 +271,15 @@ fun IaIiApp(
                             onOpenBatterySettings = onOpenBatterySettings,
                             onToggleOverlayService = onToggleOverlayService,
                             onUpdateFloatingPosition = viewModel::updateFloatingPosition,
+                            onResetFloatingPosition = viewModel::resetFloatingPosition,
                             onSetTtsEnabled = viewModel::setTtsEnabled,
                             onSetRequireConfirmation = viewModel::setRequireConfirmation,
+                            onSetAutonomousMode = viewModel::setAutonomousMode,
+                            onSetVoiceSilenceTimeoutMs = viewModel::setVoiceSilenceTimeoutMs,
                             onSetMaxNavSteps = viewModel::setMaxNavigationSteps,
                             onSetLanguageTag = viewModel::setLanguageTag,
+                            onSaveVoiceEngineConfig = viewModel::saveVoiceEngineConfig,
+                            onTestVoiceEngine = viewModel::testVoiceApiConnection,
                             modifier = contentModifier
                         )
                     }

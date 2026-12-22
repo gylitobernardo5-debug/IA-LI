@@ -16,8 +16,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -30,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,8 +58,12 @@ fun AssistantScreen(
     uiState: AssistantSnapshotUi,
     accessibilityConnected: Boolean,
     hasRealEngineConfigured: Boolean,
+    autonomousMode: Boolean,
     commandLogs: List<CommandLogEntity>,
     onStartOrCancelVoice: () -> Unit,
+    onFinishVoiceManually: () -> Unit,
+    onRepeatLastCommand: () -> Unit,
+    onAutonomousModeChanged: (Boolean) -> Unit,
     onSubmitTextCommand: (String) -> Unit,
     onEmergencyStop: () -> Unit,
     onReadScreenNow: () -> String,
@@ -69,6 +76,7 @@ fun AssistantScreen(
     var screenPreview by remember { mutableStateOf<String?>(null) }
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
+    val isListening = uiState.state == AssistantState.LISTENING
     val isBusy = uiState.state in setOf(
         AssistantState.LISTENING,
         AssistantState.PLANNING,
@@ -104,6 +112,42 @@ fun AssistantScreen(
                     state = uiState.state,
                     modifier = Modifier.testTag("assistant_state_pill")
                 )
+            }
+        }
+
+        if (uiState.isContinuousLoopActive) {
+            item {
+                SectionCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Loop de vídeos ativo",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Diz \"PARAR\" ou carrega no botão ao lado para interromper já.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = onEmergencyStop,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("stop_loop_banner_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("PARAR")
+                        }
+                    }
+                }
             }
         }
 
@@ -219,6 +263,71 @@ fun AssistantScreen(
                         )
                     }
                 }
+
+                if (isListening) {
+                    Button(
+                        onClick = onFinishVoiceManually,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("finish_voice_manually_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = "Concluir fala e enviar",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Concluir fala agora")
+                    }
+                } else if (uiState.state == AssistantState.ERROR && uiState.lastTranscript.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onRepeatLastCommand,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("repeat_last_command_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay,
+                            contentDescription = "Repetir último comando",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Repetir último comando")
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Execução autónoma",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (autonomousMode) {
+                                "Ativo: ações normais executam direto (pagamentos e eliminações pedem confirmação)."
+                            } else {
+                                "Desativado: pede confirmação antes de enviar mensagens ou publicar."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autonomousMode,
+                        onCheckedChange = onAutonomousModeChanged,
+                        modifier = Modifier.testTag("assistant_autonomous_switch")
+                    )
+                }
             }
         }
 
@@ -226,7 +335,7 @@ fun AssistantScreen(
             SectionCard {
                 SectionHeader(
                     title = "Comando escrito",
-                    subtitle = "Útil em ambientes silenciosos ou para validar a fila FIFO"
+                    subtitle = "Ex.: \"Instala o WhatsApp na Play Store\", \"Dá gosto nos posts do Facebook\", \"Passa os vídeos\""
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -239,7 +348,7 @@ fun AssistantScreen(
                         modifier = Modifier
                             .weight(1f)
                             .testTag("command_input_field"),
-                        placeholder = { Text("Ex: Abre o WhatsApp ou procura segurança") },
+                        placeholder = { Text("Escreve o teu pedido...") },
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp)
                     )

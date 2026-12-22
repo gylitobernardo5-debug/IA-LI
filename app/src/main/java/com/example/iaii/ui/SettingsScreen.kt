@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.storage.UserSettings
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -36,6 +37,9 @@ fun SettingsScreen(
     micGranted: Boolean,
     notificationGranted: Boolean,
     overlayRunning: Boolean,
+    voiceKeyMasked: String,
+    testingVoiceEngine: Boolean,
+    voiceEngineFeedback: String?,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -43,10 +47,15 @@ fun SettingsScreen(
     onOpenBatterySettings: () -> Unit,
     onToggleOverlayService: (Boolean) -> Unit,
     onUpdateFloatingPosition: (FloatingButtonPosition) -> Unit,
+    onResetFloatingPosition: () -> Unit,
     onSetTtsEnabled: (Boolean) -> Unit,
     onSetRequireConfirmation: (Boolean) -> Unit,
+    onSetAutonomousMode: (Boolean) -> Unit,
+    onSetVoiceSilenceTimeoutMs: (Long) -> Unit,
     onSetMaxNavSteps: (Int) -> Unit,
     onSetLanguageTag: (String) -> Unit,
+    onSaveVoiceEngineConfig: (String, String, String, Boolean, String?) -> Unit,
+    onTestVoiceEngine: (String, String, String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -88,7 +97,7 @@ fun SettingsScreen(
 
                 SectionHeader(
                     title = "2. Sobreposição sobre outras apps",
-                    subtitle = if (overlayGranted) "Autorizada para o botão flutuante estático." else "Necessária apenas se quiser o botão fixo sobre outras apps."
+                    subtitle = if (overlayGranted) "Autorizada para o balão flutuante arrastável." else "Necessária apenas se quiser o balão sobre outras apps."
                 )
                 OutlinedButton(
                     onClick = onOpenOverlaySettings,
@@ -139,7 +148,7 @@ fun SettingsScreen(
 
                 SectionHeader(
                     title = "5. Bateria em segundo plano",
-                    subtitle = "Evita que o sistema feche o botão flutuante ao sair da app."
+                    subtitle = "Evita que o sistema feche o balão flutuante ao sair da app."
                 )
                 OutlinedButton(
                     onClick = onOpenBatterySettings,
@@ -157,8 +166,8 @@ fun SettingsScreen(
         item {
             SectionCard {
                 SectionHeader(
-                    title = "Botão flutuante estático",
-                    subtitle = "Fixo e não arrastável, sem alças, sem animações e sem botão de reinício."
+                    title = "Balão flutuante arrastável",
+                    subtitle = "Arraste livremente com o dedo; a última posição fica guardada automaticamente. Sem alças, sem animações e sem botão de reinício."
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -176,7 +185,11 @@ fun SettingsScreen(
                     )
                 }
                 Text(
-                    text = "Posição fixa no ecrã",
+                    text = if (settings.floatingX >= 0 && settings.floatingY >= 0) {
+                        "Posição personalizada guardada (${settings.floatingX}, ${settings.floatingY})."
+                    } else {
+                        "Atalho de posição inicial"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -186,19 +199,29 @@ fun SettingsScreen(
                 ) {
                     FloatingButtonPosition.entries.forEach { position ->
                         FilterChip(
-                            selected = settings.floatingPosition == position,
+                            selected = settings.floatingPosition == position && settings.floatingX < 0,
                             onClick = { onUpdateFloatingPosition(position) },
                             label = { Text(position.labelPt, style = MaterialTheme.typography.bodySmall) },
                             modifier = Modifier.testTag("float_pos_${position.name.lowercase()}")
                         )
                     }
                 }
+                OutlinedButton(
+                    onClick = onResetFloatingPosition,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("reset_floating_position_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Repor posição do balão")
+                }
             }
         }
 
         item {
             SectionCard {
-                SectionHeader(title = "Idioma de voz e segurança")
+                SectionHeader(title = "Idioma de voz, espera e autonomia")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -216,6 +239,47 @@ fun SettingsScreen(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Column {
+                    val secondsLabel = String.format(Locale.US, "%.1fs", settings.voiceSilenceTimeoutMs / 1000f)
+                    Text(
+                        text = "Tempo de silêncio antes de executar: $secondsLabel",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Permite pausas naturais enquanto falas sem enviar o comando cedo demais.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Slider(
+                        value = settings.voiceSilenceTimeoutMs.toFloat(),
+                        onValueChange = { onSetVoiceSilenceTimeoutMs(it.toLong()) },
+                        valueRange = 1000f..6000f,
+                        steps = 9,
+                        modifier = Modifier.testTag("voice_silence_slider")
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Modo de execução autónoma", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Executa comandos normais diretamente. Pagamentos, compras, eliminações e operações irreversíveis continuam sempre protegidos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autonomousMode,
+                        onCheckedChange = onSetAutonomousMode,
+                        modifier = Modifier.testTag("autonomous_mode_switch")
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -224,7 +288,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Confirmar ações sensíveis", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Pagamentos, compras, eliminação, publicação e envio de mensagens.",
+                            "Pagamentos, compras, eliminação e operações críticas.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -276,6 +340,17 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        item {
+            VoiceEngineSection(
+                settings = settings,
+                maskedKey = voiceKeyMasked,
+                isTesting = testingVoiceEngine,
+                feedback = voiceEngineFeedback,
+                onSaveConfig = onSaveVoiceEngineConfig,
+                onTestConnection = onTestVoiceEngine
+            )
         }
     }
 }

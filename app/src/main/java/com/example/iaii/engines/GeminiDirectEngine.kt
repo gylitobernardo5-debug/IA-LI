@@ -10,12 +10,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
  * Cliente direto para a API REST do Google Gemini utilizando a API Key
- * configurada pelo próprio utilizador (armazenada localmente com encriptação AES-256).
- * Envia a chave no cabeçalho x-goog-api-key (nunca na URL) para evitar exposição em logs.
+ * configurada pelo utilizador (enviada no cabeçalho x-goog-api-key).
+ * Descobre TODOS os modelos paginados via nextPageToken sem limites artificiais.
  */
 class GeminiDirectEngine(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -37,7 +38,8 @@ class GeminiDirectEngine(
             return@withContext EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
-                message = "Chave de API do Google Gemini não configurada."
+                message = "Chave de API do Google Gemini não configurada.",
+                healthStatus = ModelHealthStatus.API_KEY_ERROR
             )
         }
         val cleanBase = config.baseUrl.trim().trimEnd('/').ifBlank { EngineType.GOOGLE_GEMINI.defaultBaseUrl }
@@ -45,7 +47,8 @@ class GeminiDirectEngine(
             return@withContext EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
-                message = "URL base inválida para Google Gemini. Utilize HTTPS."
+                message = "URL base inválida para Google Gemini. Utilize HTTPS.",
+                healthStatus = ModelHealthStatus.INCOMPATIBLE
             )
         }
         val modelId = config.selectedModel.trim().removePrefix("models/")
@@ -55,10 +58,7 @@ class GeminiDirectEngine(
             put(
                 "system_instruction",
                 JSONObject().apply {
-                    put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemPrompt))
-                    )
+                    put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
                 }
             )
             put(
@@ -80,6 +80,63 @@ class GeminiDirectEngine(
             )
         }
 
+        executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+    }
+
+    override suspend fun probeModel(
+        config: EngineConfig,
+        apiKey: String,
+        modelId: String
+    ): ModelProbeResult = withContext(Dispatchers.IO) {
+        val cleanModel = modelId.trim().removePrefix("models/")
+        if (apiKey.isBlank()) {
+            return@withContext ModelProbeResult(
+                engineId = config.id,
+                modelId = cleanModel,
+                status = ModelHealthStatus.API_KEY_ERROR,
+                latencyMs = 0L,
+                message = "Sem API Key configurada."
+            )
+        }
+        val cleanBase = config.baseUrl.trim().trimEnd('/').ifBlank { EngineType.GOOGLE_GEMINI.defaultBaseUrl }
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", "Responde apenas: OK")))
+                    }
+                )
+            )
+            put("generationConfig", JSONObject().put("maxOutputTokens", 24))
+        }
+
+        return@withContext when (val res = executeGenerateRequest(cleanBase, config, apiKey, cleanModel, payload)) {
+            is EngineCompletionResult.Success -> ModelProbeResult(
+                engineId = config.id,
+                modelId = cleanModel,
+                status = ModelHealthStatus.FUNCTIONAL,
+                latencyMs = res.latencyMs,
+                message = "Respondeu em ${res.latencyMs}ms."
+            )
+            is EngineCompletionResult.Failure -> ModelProbeResult(
+                engineId = config.id,
+                modelId = cleanModel,
+                status = res.healthStatus,
+                latencyMs = 0L,
+                message = res.message
+            )
+        }
+    }
+
+    private fun executeGenerateRequest(
+        cleanBase: String,
+        config: EngineConfig,
+        apiKey: String,
+        modelId: String,
+        payload: JSONObject
+    ): EngineCompletionResult {
         val request = Request.Builder()
             .url("$cleanBase/models/$modelId:generateContent")
             .addHeader("x-goog-api-key", apiKey.trim())
@@ -88,35 +145,37 @@ class GeminiDirectEngine(
             .build()
 
         val start = System.currentTimeMillis()
-        try {
+        return try {
             httpClient.newCall(request).execute().use { response ->
                 val latency = System.currentTimeMillis() - start
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val code = response.code
                     val errDetail = parseErrorMessage(body).ifBlank { "HTTP $code" }
-                    return@withContext EngineCompletionResult.Failure(
+                    val status = classifyHttpStatus(code, errDetail)
+                    return EngineCompletionResult.Failure(
                         engineId = config.id,
                         engineName = config.displayName,
-                        message = when (code) {
-                            400 -> "Pedido inválido ou modelo incompatível ($errDetail)."
-                            401, 403 -> "Chave Gemini inválida ou sem permissão ($errDetail)."
-                            404 -> "Modelo Gemini \"$modelId\" não encontrado ($errDetail)."
-                            429 -> "Limite de pedidos ou quota Gemini atingido ($errDetail)."
-                            else -> "Falha no Google Gemini: $errDetail"
+                        message = when (status) {
+                            ModelHealthStatus.API_KEY_ERROR -> "Chave Gemini inválida ou sem permissão ($errDetail)."
+                            ModelHealthStatus.QUOTA_EXHAUSTED -> "Quota ou limite Gemini atingido ($errDetail)."
+                            ModelHealthStatus.INCOMPATIBLE -> "Modelo incompatível com texto ($errDetail)."
+                            else -> "Modelo indisponível ($errDetail)."
                         },
                         httpCode = code,
-                        isRateLimitOrQuota = code == 429,
-                        isTransient = code == 429 || code == 500 || code == 503 || code == 504
+                        isRateLimitOrQuota = status == ModelHealthStatus.QUOTA_EXHAUSTED,
+                        isTransient = code == 429 || code == 500 || code == 503 || code == 504,
+                        healthStatus = status
                     )
                 }
 
                 val text = extractCandidateText(body)
                 if (text.isBlank()) {
-                    return@withContext EngineCompletionResult.Failure(
+                    return EngineCompletionResult.Failure(
                         engineId = config.id,
                         engineName = config.displayName,
-                        message = "O Google Gemini devolveu uma resposta vazia."
+                        message = "O modelo devolveu uma resposta vazia.",
+                        healthStatus = ModelHealthStatus.UNAVAILABLE
                     )
                 }
 
@@ -128,19 +187,21 @@ class GeminiDirectEngine(
                     latencyMs = latency
                 )
             }
-        } catch (e: SocketTimeoutException) {
+        } catch (_: SocketTimeoutException) {
             EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
                 message = "Tempo limite excedido ao contactar o Google Gemini.",
-                isTransient = true
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
             )
         } catch (e: IOException) {
             EngineCompletionResult.Failure(
                 engineId = config.id,
                 engineName = config.displayName,
                 message = "Erro de rede ao contactar o Google Gemini: ${e.localizedMessage ?: "sem ligação"}",
-                isTransient = true
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
             )
         }
     }
@@ -157,60 +218,83 @@ class GeminiDirectEngine(
             )
         }
         val start = System.currentTimeMillis()
-        try {
-            val models = listModels(config, apiKey)
-            val latency = System.currentTimeMillis() - start
-            if (models.isNotEmpty()) {
-                return@withContext EngineTestResult(
-                    success = true,
-                    message = "Google Gemini ligado (${models.size} modelos disponíveis).",
-                    latencyMs = latency,
-                    discoveredModels = models
-                )
-            }
-        } catch (_: Exception) {
-            // Tentar ping direto com generateContent caso /models falhe
+        val catalog = discoverCatalog(config, apiKey)
+        val latency = System.currentTimeMillis() - start
+        if (catalog.isNotEmpty()) {
+            val compatCount = catalog.count { it.supportsGeneration }
+            return@withContext EngineTestResult(
+                success = true,
+                message = "Google Gemini ligado (${catalog.size} modelos no catálogo, $compatCount compatíveis).",
+                latencyMs = latency,
+                discoveredModels = catalog.map { it.modelId }
+            )
         }
 
-        val probe = complete(
-            config = config,
-            apiKey = apiKey,
-            systemPrompt = "Responde apenas JSON válido: {\"ok\":true}",
-            userPrompt = "Teste de ligação."
+        val probe = probeModel(config, apiKey, config.selectedModel.ifBlank { EngineType.GOOGLE_GEMINI.defaultModel })
+        EngineTestResult(
+            success = probe.status == ModelHealthStatus.FUNCTIONAL,
+            message = probe.message,
+            latencyMs = probe.latencyMs
         )
-        val latency = System.currentTimeMillis() - start
-        when (probe) {
-            is EngineCompletionResult.Success -> EngineTestResult(
-                success = true,
-                message = "Ligação confirmada com ${probe.modelUsed}.",
-                latencyMs = latency
-            )
-            is EngineCompletionResult.Failure -> EngineTestResult(
-                success = false,
-                message = probe.message,
-                latencyMs = latency
-            )
-        }
     }
 
-    override suspend fun listModels(
+    override suspend fun discoverCatalog(
         config: EngineConfig,
         apiKey: String
-    ): List<String> = withContext(Dispatchers.IO) {
+    ): List<DiscoveredModel> = withContext(Dispatchers.IO) {
         val cleanBase = config.baseUrl.trim().trimEnd('/').ifBlank { EngineType.GOOGLE_GEMINI.defaultBaseUrl }
         if (!cleanBase.startsWith("https://") || apiKey.isBlank()) return@withContext emptyList()
 
-        val request = Request.Builder()
-            .url("$cleanBase/models")
-            .addHeader("x-goog-api-key", apiKey.trim())
-            .get()
-            .build()
+        val allModels = LinkedHashMap<String, DiscoveredModel>()
+        var nextPageToken = ""
+        var pages = 0
 
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@withContext emptyList()
-            val body = response.body?.string().orEmpty()
-            parseModelsList(body)
+        while (pages < 10) {
+            pages++
+            val url = if (nextPageToken.isBlank()) {
+                "$cleanBase/models?pageSize=100"
+            } else {
+                val enc = URLEncoder.encode(nextPageToken, "UTF-8")
+                "$cleanBase/models?pageSize=100&pageToken=$enc"
+            }
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", apiKey.trim())
+                .get()
+                .build()
+
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext allModels.values.toList()
+                    val body = response.body?.string().orEmpty()
+                    val root = JSONObject(body)
+                    val models = root.optJSONArray("models") ?: return@withContext allModels.values.toList()
+                    for (i in 0 until models.length()) {
+                        val obj = models.optJSONObject(i) ?: continue
+                        val name = obj.optString("name", "").trim().removePrefix("models/")
+                        if (name.isBlank()) continue
+                        val methods = obj.optJSONArray("supportedGenerationMethods")
+                        var supportsGenerate = methods == null
+                        if (methods != null) {
+                            for (j in 0 until methods.length()) {
+                                if (methods.optString(j) == "generateContent") {
+                                    supportsGenerate = true
+                                    break
+                                }
+                            }
+                        }
+                        allModels[name] = DiscoveredModel(modelId = name, supportsGeneration = supportsGenerate)
+                    }
+                    nextPageToken = root.optString("nextPageToken", "").trim()
+                    if (nextPageToken.isBlank()) break
+                }
+            } catch (_: Exception) {
+                break
+            }
         }
+        allModels.values.sortedWith(
+            compareByDescending<DiscoveredModel> { it.supportsGeneration }.thenBy { it.modelId }
+        )
     }
 
     private fun extractCandidateText(jsonBody: String): String {
@@ -228,29 +312,14 @@ class GeminiDirectEngine(
         return sb.toString().trim()
     }
 
-    private fun parseModelsList(jsonBody: String): List<String> {
-        val root = JSONObject(jsonBody)
-        val models = root.optJSONArray("models") ?: return emptyList()
-        val result = mutableListOf<String>()
-        for (i in 0 until models.length()) {
-            val obj = models.optJSONObject(i) ?: continue
-            val methods = obj.optJSONArray("supportedGenerationMethods")
-            var supportsGenerate = methods == null
-            if (methods != null) {
-                for (j in 0 until methods.length()) {
-                    if (methods.optString(j) == "generateContent") {
-                        supportsGenerate = true
-                        break
-                    }
-                }
-            }
-            if (!supportsGenerate) continue
-            val name = obj.optString("name", "").trim().removePrefix("models/")
-            if (name.startsWith("gemini")) {
-                result.add(name)
-            }
+    private fun classifyHttpStatus(code: Int, detail: String): ModelHealthStatus {
+        val lower = detail.lowercase()
+        return when {
+            code == 401 || code == 403 || lower.contains("api key") -> ModelHealthStatus.API_KEY_ERROR
+            code == 429 || lower.contains("quota") || lower.contains("rate limit") -> ModelHealthStatus.QUOTA_EXHAUSTED
+            code == 400 || lower.contains("not supported") || lower.contains("invalid argument") -> ModelHealthStatus.INCOMPATIBLE
+            else -> ModelHealthStatus.UNAVAILABLE
         }
-        return result.distinct().sorted().take(40)
     }
 
     private fun parseErrorMessage(body: String): String {

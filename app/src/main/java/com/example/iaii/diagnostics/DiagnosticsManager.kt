@@ -85,13 +85,13 @@ class DiagnosticsManager(private val context: Context) {
             ),
             DiagnosticItem(
                 id = "overlay",
-                title = "Permissão de sobreposição (botão fixo)",
+                title = "Permissão de sobreposição (balão arrastável)",
                 value = if (overlayGranted) {
                     if (overlayRunning) "Autorizado · Ativo" else "Autorizado · Parado"
                 } else {
                     "Não autorizado"
                 },
-                detail = "Botão estático e não arrastável sobre outras aplicações.",
+                detail = "Balão livremente arrastável sobre outras apps com posição guardada.",
                 health = if (overlayGranted) CheckHealth.OK else CheckHealth.WARNING
             ),
             DiagnosticItem(
