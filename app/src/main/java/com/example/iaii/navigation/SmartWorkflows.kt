@@ -4,6 +4,8 @@ import com.example.iaii.accessibility.IaIiAccessibilityService
 import com.example.iaii.accessibility.ScreenElement
 import com.example.iaii.accessibility.ScreenSnapshot
 import com.example.iaii.applications.AppDiscoveryManager
+import com.example.iaii.applications.AppFuzzyMatcher
+import com.example.iaii.applications.AppMatchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -17,9 +19,10 @@ data class WorkflowOutcome(
 
 /**
  * Fluxos nativos de navegação inteligente com verificação real da árvore de acessibilidade:
- * 1) Play Store (abrir, pesquisar, selecionar melhor resultado, clicar Instalar, confirmar estado)
- * 2) Facebook auto-gostos (nunca remove gostos já ativos)
- * 3) Vídeos contínuos (loop honesto com paragem prioritária)
+ * 1) Play Store (abrir, esperar ecrã, pesquisar, abrir app correta, clicar Instalar, verificar progresso)
+ * 2) Pesquisa em qualquer app (YouTube, WhatsApp, Chrome, Spotify, etc.)
+ * 3) Facebook auto-gostos (nunca remove gostos já ativos)
+ * 4) Vídeos contínuos (loop honesto com paragem prioritária)
  */
 class SmartWorkflows(
     private val appDiscoveryManager: AppDiscoveryManager,
@@ -27,7 +30,7 @@ class SmartWorkflows(
 ) {
 
     // -------------------------------------------------------------------------
-    // 1. PLAY STORE: PESQUISAR E INSTALAR
+    // 1. PLAY STORE: ABRIR, PESQUISAR, ABRIR PÁGINA, INSTALAR E VERIFICAR
     // -------------------------------------------------------------------------
     suspend fun runPlayStoreInstall(
         appName: String,
@@ -46,131 +49,243 @@ class SmartWorkflows(
         if (!launched) {
             return WorkflowOutcome(false, "Não foi possível abrir a Google Play Store neste dispositivo.")
         }
-        delay(1200L)
+        waitForPackage(service, PLAY_STORE_PACKAGE, timeoutMs = 4500L)
+        delay(600L)
 
-        // Tenta abrir o campo de pesquisa (ícone de lupa ou separador Pesquisa).
-        onStatus("A procurar a lupa de pesquisa...")
-        var searchOpened = service.findAndClickSearch()
-        if (!searchOpened) {
-            service.findAndClickWithFallback("Pesquisa") ||
+        // Passo 2: abrir o campo de pesquisa (tenta lupa, separador Pesquisa ou barra de pesquisa).
+        onStatus("A procurar onde pesquisar na Play Store...")
+        var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
+        var attempt = 0
+        while (!editableReady && attempt < 3 && currentCoroutineContext().isActive) {
+            attempt++
+            val clickedSearch = service.findAndClickSearch() ||
+                service.findAndClickWithFallback("Pesquisa") ||
+                service.findAndClickWithFallback("Pesquisar") ||
                 service.findAndClickWithFallback("Search") ||
-                service.findAndClickWithFallback("Pesquisar apps")
-            delay(500L)
-            searchOpened = service.findAndClickSearch()
-        }
-        delay(650L)
-
-        // Garante que existe um campo editável para escrever o nome da aplicação.
-        var snapshot = service.captureCurrentSnapshot()
-        var hasEditable = snapshot?.elements?.any { it.isEditable } == true
-        if (!hasEditable) {
-            service.findAndClickWithFallback("Pesquisar apps e jogos") ||
+                service.findAndClickWithFallback("Pesquisar apps e jogos") ||
+                service.findAndClickWithFallback("Search apps & games") ||
                 service.findAndClickWithFallback("Search apps")
-            delay(600L)
-            snapshot = service.captureCurrentSnapshot()
-            hasEditable = snapshot?.elements?.any { it.isEditable } == true
+            delay(if (clickedSearch) 700L else 500L)
+            editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         }
-        if (!hasEditable) {
+        if (!editableReady) {
             return WorkflowOutcome(
                 false,
-                "Abri a Play Store, mas não encontrei o campo de pesquisa acessível.",
-                "searchOpened=$searchOpened"
+                "Abri a Play Store, mas não encontrei o campo de pesquisa acessível. Confirma se a Play Store está desbloqueada e sem diálogos abertos."
             )
         }
 
+        // Passo 3: escrever o nome da aplicação e submeter pesquisa.
         onStatus("A pesquisar \"$cleanName\"...")
         val typed = service.typeText("", cleanName)
         if (!typed) {
             return WorkflowOutcome(false, "Não foi possível escrever \"$cleanName\" no campo de pesquisa.")
         }
-        delay(350L)
+        delay(450L)
 
         val submitted = service.performImeSearch()
         if (!submitted) {
-            // Se não encontrou IME ENTER, tenta clicar na primeira sugestão exata.
+            // Tenta carregar numa sugestão de autocompletar correspondente
             service.findAndClickWithFallback(cleanName)
         }
-        delay(1400L)
+        delay(1600L)
 
-        // Avalia resultados da pesquisa por correspondência real de texto.
+        // Passo 4: analisar resultados reais da pesquisa e abrir a aplicação certa.
         onStatus("A analisar os resultados da Play Store...")
-        val resultSnap = service.captureCurrentSnapshot()
+        var resultSnap = service.captureCurrentSnapshot()
+        if (resultSnap == null || resultSnap.elements.isEmpty()) {
+            delay(1000L)
+            resultSnap = service.captureCurrentSnapshot()
+        }
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
             return WorkflowOutcome(false, "Os resultados da Play Store não ficaram disponíveis.")
         }
 
-        val bestResult = findBestPlayStoreMatch(resultSnap, cleanName)
-        if (bestResult == null) {
-            return WorkflowOutcome(
-                false,
-                "Não encontrei um resultado correspondente a \"$cleanName\" nos elementos visíveis."
-            )
-        }
+        // Verifica primeiro se já abriu diretamente a página da app com botão Instalar.
+        var pageSnap = resultSnap
+        val alreadyOnDetail = isSameAppScreen(resultSnap, cleanName) &&
+            (service.findInstallButton() != null || detectPlayStoreInstallStatus(resultSnap) != InstallStatus.UNKNOWN)
 
-        // Verifica se já existe botão Instalar diretamente nos resultados; caso contrário abre a página.
-        val directInstall = service.findInstallButton()
-        if (directInstall == null || !isSameAppScreen(resultSnap, cleanName)) {
-            onStatus("A abrir a página de \"${bestResult.displayLabel.take(40)}\"...")
-            val openedAppPage = service.findAndClickWithFallback(bestResult.displayLabel)
-            if (!openedAppPage) {
-                service.clickElementBounds(bestResult.bounds)
+        if (!alreadyOnDetail) {
+            val bestResult = findBestPlayStoreMatch(resultSnap, cleanName)
+            if (bestResult == null) {
+                // Tenta uma rolagem caso os anúncios estejam no topo
+                service.scroll("down")
+                delay(700L)
+                val scrolledSnap = service.captureCurrentSnapshot()
+                val afterScrollMatch = scrolledSnap?.let { findBestPlayStoreMatch(it, cleanName) }
+                if (afterScrollMatch == null) {
+                    return WorkflowOutcome(
+                        false,
+                        "Não encontrei um resultado correspondente a \"$cleanName\" na Play Store."
+                    )
+                }
+                onStatus("A abrir a página de \"${afterScrollMatch.displayLabel.take(40)}\"...")
+                if (!service.findAndClickWithFallback(afterScrollMatch.displayLabel)) {
+                    service.clickElementBounds(afterScrollMatch.bounds)
+                }
+            } else {
+                onStatus("A abrir a página de \"${bestResult.displayLabel.take(40)}\"...")
+                if (!service.findAndClickWithFallback(bestResult.displayLabel)) {
+                    service.clickElementBounds(bestResult.bounds)
+                }
             }
-            delay(1300L)
+            delay(1500L)
+            pageSnap = service.captureCurrentSnapshot()
         }
 
-        // Confirma botão Instalar / estado já instalado.
-        val pageSnap = service.captureCurrentSnapshot()
-        val alreadyStatus = detectPlayStoreInstallStatus(pageSnap)
-        if (alreadyStatus == InstallStatus.INSTALLED) {
+        // Passo 5: verificar se já está instalada ou em progresso.
+        val initialStatus = detectPlayStoreInstallStatus(pageSnap)
+        if (initialStatus == InstallStatus.INSTALLED) {
             return WorkflowOutcome(true, "\"$cleanName\" já está instalada neste dispositivo.")
         }
-        if (alreadyStatus == InstallStatus.IN_PROGRESS) {
-            return WorkflowOutcome(true, "A transferência de \"$cleanName\" já está em curso.")
+        if (initialStatus == InstallStatus.IN_PROGRESS) {
+            return WorkflowOutcome(true, "A transferência/instalação de \"$cleanName\" já está em curso.")
         }
 
+        // Passo 6: localizar e clicar no botão Instalar.
         var installBtn = service.findInstallButton()
-        if (installBtn == null) {
-            // Tenta uma rolagem ligeira caso o botão esteja parcialmente fora da área visível.
+        var scrollTries = 0
+        while (installBtn == null && scrollTries < 2 && currentCoroutineContext().isActive) {
+            scrollTries++
             service.scroll("down")
-            delay(500L)
+            delay(600L)
             installBtn = service.findInstallButton()
         }
         if (installBtn == null) {
             return WorkflowOutcome(
                 false,
-                "Abri a página da app, mas não encontrei o botão Instalar disponível."
+                "Abri a página de \"$cleanName\", mas o botão Instalar não está disponível (pode exigir iniciar sessão na Play Store ou não ser compatível)."
             )
         }
 
         onStatus("A iniciar a instalação de \"$cleanName\"...")
-        val clickedInstall = service.findAndClickWithFallback(
-            installBtn.text.ifBlank { installBtn.contentDescription.ifBlank { "Instalar" } }
-        ) || service.clickElementBounds(installBtn.bounds)
+        val installLabel = installBtn.text.ifBlank { installBtn.contentDescription.ifBlank { "Instalar" } }
+        val clickedInstall = service.findAndClickWithFallback(installLabel) ||
+            service.clickElementBounds(installBtn.bounds)
         if (!clickedInstall) {
-            return WorkflowOutcome(false, "Não foi possível carregar no botão Instalar.")
+            return WorkflowOutcome(false, "Não foi possível carregar no botão Instalar de \"$cleanName\".")
         }
 
-        delay(1200L)
-        val afterSnap = service.captureCurrentSnapshot()
-        val finalStatus = detectPlayStoreInstallStatus(afterSnap)
-        return when (finalStatus) {
-            InstallStatus.IN_PROGRESS -> WorkflowOutcome(
-                true,
-                "Instalação de \"$cleanName\" iniciada (a transferir/pendente)."
-            )
+        // Passo 7: verificar o estado após clicar (poll real até 6 segundos).
+        onStatus("A verificar início da transferência...")
+        var verifiedStatus = InstallStatus.UNKNOWN
+        repeat(6) {
+            if (!currentCoroutineContext().isActive) return@repeat
+            delay(1000L)
+            val snap = service.captureCurrentSnapshot()
+            verifiedStatus = detectPlayStoreInstallStatus(snap)
+            if (verifiedStatus == InstallStatus.IN_PROGRESS || verifiedStatus == InstallStatus.INSTALLED) {
+                return@repeat
+            }
+        }
+
+        return when (verifiedStatus) {
             InstallStatus.INSTALLED -> WorkflowOutcome(
                 true,
-                "\"$cleanName\" encontra-se instalada."
+                "\"$cleanName\" foi instalada e está pronta a abrir."
+            )
+            InstallStatus.IN_PROGRESS -> WorkflowOutcome(
+                true,
+                "Instalação de \"$cleanName\" iniciada na Play Store (a transferir/instalar)."
             )
             InstallStatus.UNKNOWN -> WorkflowOutcome(
                 true,
-                "Carreguei em Instalar para \"$cleanName\". Confirma o progresso na Play Store."
+                "Carreguei em Instalar para \"$cleanName\". Se a Play Store pedir confirmação ou escolha de rede, conclui no ecrã."
             )
         }
     }
 
     // -------------------------------------------------------------------------
-    // 2. FACEBOOK: DAR GOSTO / LIKE EM PUBLICAÇÕES VISÍVEIS (SEM DESFAZER GOSTO)
+    // 2. PESQUISAR EM QUALQUER APLICAÇÃO (ex.: YouTube -> "Leviano")
+    // -------------------------------------------------------------------------
+    suspend fun runSearchInApp(
+        appTarget: String,
+        query: String,
+        onStatus: (String) -> Unit
+    ): WorkflowOutcome {
+        val cleanApp = appTarget.trim()
+        val cleanQuery = query.trim()
+        if (cleanApp.isEmpty() || cleanQuery.isEmpty()) {
+            return WorkflowOutcome(false, "Indica a aplicação e o que queres pesquisar.")
+        }
+
+        val service = serviceProvider()
+            ?: return WorkflowOutcome(false, "Ativa o Serviço de Acessibilidade para pesquisar em $cleanApp.")
+
+        val allApps = appDiscoveryManager.getAllApps()
+        val resolvedPkg = resolvePackageName(cleanApp, allApps)
+        if (resolvedPkg == null) {
+            return WorkflowOutcome(false, "Não encontrei a aplicação \"$cleanApp\" instalada neste dispositivo.")
+        }
+
+        onStatus("A abrir $cleanApp...")
+        val launched = appDiscoveryManager.launchApp(resolvedPkg)
+        if (!launched) {
+            return WorkflowOutcome(false, "Não foi possível abrir $cleanApp.")
+        }
+        waitForPackage(service, resolvedPkg, timeoutMs = 4500L)
+        delay(700L)
+
+        // Tenta localizar e abrir o ícone ou barra de pesquisa (suporta lupa sem texto).
+        onStatus("A localizar a pesquisa em $cleanApp...")
+        var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
+        var searchTries = 0
+        while (!editableReady && searchTries < 3 && currentCoroutineContext().isActive) {
+            searchTries++
+            val clicked = service.findAndClickSearch() ||
+                service.findAndClickWithFallback("Pesquisar") ||
+                service.findAndClickWithFallback("Pesquisa") ||
+                service.findAndClickWithFallback("Search") ||
+                service.findAndClickWithFallback("Procurar")
+            delay(if (clicked) 750L else 500L)
+            editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
+        }
+
+        if (!editableReady) {
+            return WorkflowOutcome(
+                false,
+                "Abri $cleanApp, mas não consegui abrir o campo de pesquisa acessível."
+            )
+        }
+
+        val beforeFingerprint = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
+        onStatus("A pesquisar \"$cleanQuery\" em $cleanApp...")
+        val typed = service.typeText("", cleanQuery)
+        if (!typed) {
+            return WorkflowOutcome(false, "Não foi possível escrever \"$cleanQuery\" na pesquisa de $cleanApp.")
+        }
+        delay(450L)
+
+        val submitted = service.performImeSearch()
+        if (!submitted) {
+            service.findAndClickWithFallback(cleanQuery)
+        }
+        delay(1400L)
+
+        val afterSnap = service.captureCurrentSnapshot()
+        val resultsVisible = afterSnap != null && (
+            afterSnap.fingerprint != beforeFingerprint ||
+                afterSnap.elements.any {
+                    it.displayLabel.contains(cleanQuery, ignoreCase = true) && !it.isEditable
+                }
+            )
+
+        return if (resultsVisible) {
+            WorkflowOutcome(
+                true,
+                "Pesquisa por \"$cleanQuery\" apresentada em $cleanApp. Estou pronto para o próximo comando."
+            )
+        } else {
+            WorkflowOutcome(
+                true,
+                "Escrevi \"$cleanQuery\" na pesquisa de $cleanApp e enviei o pedido. Confirma os resultados no ecrã."
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. FACEBOOK: DAR GOSTO / LIKE EM PUBLICAÇÕES VISÍVEIS (SEM DESFAZER GOSTO)
     // -------------------------------------------------------------------------
     suspend fun runFacebookLikeVisible(
         maxLikes: Int = 5,
@@ -187,7 +302,8 @@ class SmartWorkflows(
             if (!opened) {
                 return WorkflowOutcome(false, "Facebook não está instalado ou não pôde ser aberto.")
             }
-            delay(1300L)
+            waitForPackage(service, "facebook", timeoutMs = 4500L)
+            delay(800L)
         }
 
         var likedCount = 0
@@ -205,7 +321,6 @@ class SmartWorkflows(
             }
 
             if (candidate == null) {
-                // Faz um scroll suave para procurar mais publicações visíveis.
                 onStatus("A procurar mais publicações visíveis...")
                 val moved = service.scroll("down") || service.performSwipe("down")
                 if (!moved) break
@@ -253,7 +368,7 @@ class SmartWorkflows(
     }
 
     // -------------------------------------------------------------------------
-    // 3. VÍDEOS CONTÍNUOS (LOOP COM PARAGEM PRIORITÁRIA E METADADOS HONESTOS)
+    // 4. VÍDEOS CONTÍNUOS (LOOP COM PARAGEM PRIORITÁRIA E METADADOS HONESTOS)
     // -------------------------------------------------------------------------
     suspend fun runContinuousVideoLoop(
         mode: String,
@@ -327,11 +442,49 @@ class SmartWorkflows(
         )
     }
 
+    private suspend fun waitForPackage(
+        service: IaIiAccessibilityService,
+        expectedPackagePart: String,
+        timeoutMs: Long
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            val pkg = service.captureCurrentSnapshot()?.packageName.orEmpty()
+            if (pkg.contains(expectedPackagePart, ignoreCase = true)) {
+                return
+            }
+            delay(300L)
+        }
+    }
+
+    private fun resolvePackageName(
+        appTarget: String,
+        installed: List<com.example.iaii.applications.InstalledApp>
+    ): String? {
+        val norm = ScreenElement.normalizeToken(appTarget)
+        val knownPkg = when {
+            norm.contains("youtube") -> YOUTUBE_PACKAGE
+            norm.contains("play store") || norm.contains("playstore") || norm.contains("google play") -> PLAY_STORE_PACKAGE
+            norm.contains("facebook lite") -> FACEBOOK_LITE_PACKAGE
+            norm.contains("facebook") -> FACEBOOK_PACKAGE
+            else -> null
+        }
+        if (knownPkg != null && (installed.isEmpty() || installed.any { it.packageName == knownPkg })) {
+            return knownPkg
+        }
+        return when (val match = AppFuzzyMatcher.resolve(appTarget, installed)) {
+            is AppMatchResult.Exact -> match.app.packageName
+            is AppMatchResult.Ambiguous -> match.candidates.firstOrNull()?.packageName
+            AppMatchResult.NotFound -> appTarget.takeIf { it.contains('.') } ?: knownPkg
+        }
+    }
+
     enum class InstallStatus { INSTALLED, IN_PROGRESS, UNKNOWN }
     data class PlaybackTiming(val elapsedSec: Int, val totalSec: Int)
 
     companion object {
         const val PLAY_STORE_PACKAGE = "com.android.vending"
+        const val YOUTUBE_PACKAGE = "com.google.android.youtube"
         const val FACEBOOK_PACKAGE = "com.facebook.katana"
         const val FACEBOOK_LITE_PACKAGE = "com.facebook.lite"
         private const val MIN_VIDEO_INTERVAL_MS = 2000L
@@ -351,7 +504,7 @@ class SmartWorkflows(
                 "interrompe", "interromper", "para tudo", "parar tudo", "para os videos",
                 "parar videos", "para o loop", "parar agora"
             )
-            return norm in exactTriggers || norm.startsWith("para de ") || norm.startsWith("parar de ")
+            return norm in exactTriggers || norm.startsWith("para de passar") || norm.startsWith("parar de passar")
         }
 
         /**
@@ -370,7 +523,7 @@ class SmartWorkflows(
                         !el.isSearchControl &&
                         !el.isInstallButton &&
                         label.length >= 2 &&
-                        label.length <= 80
+                        label.length <= 90
                 }
                 .mapNotNull { el ->
                     val labelNorm = ScreenElement.normalizeToken(el.displayLabel)
@@ -401,21 +554,27 @@ class SmartWorkflows(
         fun detectPlayStoreInstallStatus(snapshot: ScreenSnapshot?): InstallStatus {
             if (snapshot == null) return InstallStatus.UNKNOWN
             val labels = snapshot.elements.map { ScreenElement.normalizeToken("${it.text} ${it.contentDescription}") }
-            if (labels.any { it.contains("pendente") || it.contains("pending") || it.contains("a transferir") || it.contains("downloading") || it.contains("a instalar") || it.contains("installing") }) {
+            if (labels.any {
+                    it.contains("pendente") ||
+                        it.contains("pending") ||
+                        it.contains("a transferir") ||
+                        it.contains("downloading") ||
+                        it.contains("a instalar") ||
+                        it.contains("installing") ||
+                        it == "cancelar" ||
+                        it == "cancel"
+                }
+            ) {
                 return InstallStatus.IN_PROGRESS
             }
             if (labels.any { it == "desinstalar" || it == "uninstall" } &&
-                labels.any { it == "abrir" || it == "open" }
+                labels.any { it == "abrir" || it == "open" || it == "jogar" || it == "play" }
             ) {
                 return InstallStatus.INSTALLED
             }
             return InstallStatus.UNKNOWN
         }
 
-        /**
-         * Extrai metadados reais de tempo/duração se a app os expuser em texto ou contentDescription.
-         * Nunca inventa progresso nem assume que um vídeo terminou sem evidência real.
-         */
         fun extractPlaybackTiming(snapshot: ScreenSnapshot?): PlaybackTiming? {
             if (snapshot == null) return null
             for (el in snapshot.elements) {

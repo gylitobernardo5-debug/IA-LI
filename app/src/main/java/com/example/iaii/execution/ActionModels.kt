@@ -25,6 +25,7 @@ enum class ActionType(val wireName: String) {
     WAIT("wait"),
     VERIFY_ELEMENT("verify_element"),
     PLAYSTORE_INSTALL("playstore_install"),
+    SEARCH_IN_APP("search_in_app"),
     LIKE_VISIBLE_POSTS("like_visible_posts"),
     CONTINUOUS_VIDEO_NEXT("continuous_video_next"),
     STOP_LOOP("stop_loop");
@@ -50,6 +51,7 @@ data class ActionPlan(
     val needsClarification: Boolean,
     val clarificationQuestion: String,
     val actions: List<PlannedAction>,
+    val goalCompleted: Boolean = true,
     val engineName: String = "",
     val modelUsed: String = "",
     val isPlaceholder: Boolean = false,

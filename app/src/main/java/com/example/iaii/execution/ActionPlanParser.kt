@@ -24,6 +24,7 @@ object ActionPlanParser {
             val reply = root.optString("reply", "").trim()
             val needsClarification = root.optBoolean("needs_clarification", false)
             val clarificationQuestion = root.optString("clarification_question", "").trim()
+            val goalCompleted = root.optBoolean("goal_completed", true)
             val actionsArray = root.optJSONArray("actions")
 
             val parsedActions = mutableListOf<PlannedAction>()
@@ -69,7 +70,8 @@ object ActionPlanParser {
                     },
                     needsClarification = needsClarification,
                     clarificationQuestion = clarificationQuestion,
-                    actions = parsedActions
+                    actions = parsedActions,
+                    goalCompleted = goalCompleted
                 )
             )
         } catch (e: Exception) {

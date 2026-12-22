@@ -21,9 +21,11 @@ sealed interface VoiceEvent {
 }
 
 /**
- * Reconhecimento de voz nativo Android configurado para Português de Moçambique (pt-MZ)
- * com acumulação inteligente de pausas: só conclui e envia o comando após o tempo de
- * silêncio configurado pelo utilizador ou quando o utilizador carrega em "Concluir".
+ * Reconhecimento de voz nativo Android (pt-MZ / pt-PT / pt-BR) com:
+ * 1) Acumulação inteligente de pausas (tempo de silêncio configurável).
+ * 2) Modo de escuta contínua real: quando ativado uma vez, permanece ativo após
+ *    responder, após períodos de silêncio e em segundo plano até o utilizador desligar.
+ * 3) Pausa automática durante síntese de voz (TTS) para evitar eco do próprio assistente.
  */
 class VoiceRecognizerManager(
     private val context: Context,
@@ -35,11 +37,14 @@ class VoiceRecognizerManager(
     private val accumulatedSegments = mutableListOf<String>()
     private var currentSegmentPartial: String = ""
     private var sessionActive: Boolean = false
+    private var continuousSessionWanted: Boolean = false
+    private var pausedForTts: Boolean = false
     private var activeLanguageTag: String = "pt-MZ"
     private var activeSilenceTimeoutMs: Long = DEFAULT_SILENCE_TIMEOUT_MS
     private var lastVoiceTranscript: String = ""
     private var lastSpeechActivityMs: Long = 0L
     private var consecutiveNoMatchCount: Int = 0
+    private var consecutiveBusyErrors: Int = 0
     private var sessionStartedMs: Long = 0L
 
     private val finalizeRunnable = Runnable {
@@ -47,27 +52,39 @@ class VoiceRecognizerManager(
     }
 
     private val restartRunnable = Runnable {
-        if (sessionActive) {
+        if (sessionActive && !pausedForTts) {
             beginRecognizerPass()
+        }
+    }
+
+    private val continuousResumeRunnable = Runnable {
+        if (continuousSessionWanted && !pausedForTts && !sessionActive) {
+            startPassInternal()
         }
     }
 
     private val _state = MutableStateFlow<VoiceEvent>(VoiceEvent.Idle)
     val state: StateFlow<VoiceEvent> = _state.asStateFlow()
 
+    private val _continuousActive = MutableStateFlow(false)
+    val continuousActive: StateFlow<Boolean> = _continuousActive.asStateFlow()
+
     val isAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(context)
 
     fun isSessionActive(): Boolean = sessionActive
 
+    fun isContinuousSessionActive(): Boolean = continuousSessionWanted
+
     fun lastTranscript(): String = lastVoiceTranscript
 
     fun startListening(
         languageTag: String = "pt-MZ",
-        silenceTimeoutMs: Long = DEFAULT_SILENCE_TIMEOUT_MS
+        silenceTimeoutMs: Long = DEFAULT_SILENCE_TIMEOUT_MS,
+        continuous: Boolean = false
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { startListening(languageTag, silenceTimeoutMs) }
+            mainHandler.post { startListening(languageTag, silenceTimeoutMs, continuous) }
             return
         }
         if (!isAvailable) {
@@ -77,11 +94,58 @@ class VoiceRecognizerManager(
             )
             return
         }
-        cancelPendingCallbacks()
-        destroyRecognizerOnly()
-
         activeLanguageTag = languageTag.ifBlank { "pt-MZ" }
         activeSilenceTimeoutMs = silenceTimeoutMs.coerceIn(MIN_SILENCE_TIMEOUT_MS, MAX_SILENCE_TIMEOUT_MS)
+        continuousSessionWanted = continuous
+        _continuousActive.value = continuous
+        pausedForTts = false
+        consecutiveBusyErrors = 0
+        startPassInternal()
+    }
+
+    fun pauseForSpeaking() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { pauseForSpeaking() }
+            return
+        }
+        if (!continuousSessionWanted && !sessionActive) return
+        pausedForTts = true
+        sessionActive = false
+        cancelPendingCallbacks()
+        accumulatedSegments.clear()
+        currentSegmentPartial = ""
+        destroyRecognizerOnly()
+    }
+
+    fun resumeAfterSpeaking(delayMs: Long = 350L) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { resumeAfterSpeaking(delayMs) }
+            return
+        }
+        pausedForTts = false
+        if (continuousSessionWanted && !sessionActive) {
+            mainHandler.removeCallbacks(continuousResumeRunnable)
+            mainHandler.postDelayed(continuousResumeRunnable, delayMs)
+        }
+    }
+
+    /**
+     * Retoma a escuta contínua após concluir um comando ou após falha transitória.
+     */
+    fun notifyCommandFinished() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { notifyCommandFinished() }
+            return
+        }
+        if (continuousSessionWanted && !pausedForTts && !sessionActive) {
+            mainHandler.removeCallbacks(continuousResumeRunnable)
+            mainHandler.postDelayed(continuousResumeRunnable, 450L)
+        }
+    }
+
+    private fun startPassInternal() {
+        cancelPendingCallbacks()
+        destroyRecognizerOnly()
         accumulatedSegments.clear()
         currentSegmentPartial = ""
         consecutiveNoMatchCount = 0
@@ -89,7 +153,6 @@ class VoiceRecognizerManager(
         sessionStartedMs = System.currentTimeMillis()
         lastSpeechActivityMs = sessionStartedMs
         _state.value = VoiceEvent.Listening
-
         beginRecognizerPass()
     }
 
@@ -107,7 +170,6 @@ class VoiceRecognizerManager(
         if (combined.isNotBlank()) {
             finalizeSessionInternal()
         } else {
-            // Dá um instante para receber o último onResults antes de encerrar.
             try {
                 recognizer?.stopListening()
             } catch (_: Exception) {
@@ -117,9 +179,6 @@ class VoiceRecognizerManager(
         }
     }
 
-    /**
-     * Repete o último comando reconhecido caso seja útil ao utilizador.
-     */
     fun repeatLast(): Boolean {
         val last = lastVoiceTranscript.trim()
         if (last.isEmpty()) return false
@@ -128,12 +187,15 @@ class VoiceRecognizerManager(
         return true
     }
 
+    /**
+     * Desliga completamente a escuta (incluindo modo contínuo).
+     */
     fun stop() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { stopInternal() }
+            mainHandler.post { stopInternal(disableContinuous = true) }
             return
         }
-        stopInternal()
+        stopInternal(disableContinuous = true)
     }
 
     fun reset() {
@@ -141,19 +203,28 @@ class VoiceRecognizerManager(
             mainHandler.post { reset() }
             return
         }
-        if (!sessionActive) {
+        if (!sessionActive && !continuousSessionWanted) {
             _state.value = VoiceEvent.Idle
         }
     }
 
     private fun beginRecognizerPass() {
-        if (!sessionActive) return
+        if (!sessionActive || pausedForTts) return
         destroyRecognizerOnly()
-        val sr = SpeechRecognizer.createSpeechRecognizer(context)
+        val sr = try {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        } catch (e: Exception) {
+            handleFatalOrRecoverableError(
+                SpeechRecognizer.ERROR_SERVER,
+                "Erro ao iniciar reconhecimento de voz: ${e.localizedMessage ?: "serviço indisponível"}"
+            )
+            return
+        }
         recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                if (!sessionActive) return
+                if (!sessionActive || pausedForTts) return
+                consecutiveBusyErrors = 0
                 val combined = buildCombinedTranscript()
                 _state.value = if (combined.isNotBlank()) {
                     VoiceEvent.Partial(combined)
@@ -163,28 +234,23 @@ class VoiceRecognizerManager(
             }
 
             override fun onBeginningOfSpeech() {
-                if (!sessionActive) return
+                if (!sessionActive || pausedForTts) return
                 lastSpeechActivityMs = System.currentTimeMillis()
                 consecutiveNoMatchCount = 0
                 mainHandler.removeCallbacks(finalizeRunnable)
             }
 
             override fun onRmsChanged(rmsdB: Float) {
-                // Pequena proteção contra ruído constante: só regista voz clara acima de limiar.
-                if (sessionActive && rmsdB > VOICE_RMS_THRESHOLD_DB) {
+                if (sessionActive && !pausedForTts && rmsdB > VOICE_RMS_THRESHOLD_DB) {
                     lastSpeechActivityMs = System.currentTimeMillis()
                 }
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-            override fun onEndOfSpeech() {
-                if (!sessionActive) return
-                // Não conclui aqui: espera onResults para acumular e aplicar silêncio.
-            }
+            override fun onEndOfSpeech() = Unit
 
             override fun onError(error: Int) {
-                if (!sessionActive) return
+                if (!sessionActive || pausedForTts) return
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
@@ -197,6 +263,9 @@ class VoiceRecognizerManager(
                             } else {
                                 scheduleSilenceFinalizeOrRestart()
                             }
+                        } else if (continuousSessionWanted) {
+                            // No modo contínuo nunca desiste por silêncio — reinicia silenciosamente!
+                            mainHandler.postDelayed(restartRunnable, 260L)
                         } else if (consecutiveNoMatchCount < 2 && elapsedTotal < MAX_INITIAL_WAIT_MS) {
                             consecutiveNoMatchCount++
                             mainHandler.postDelayed(restartRunnable, 160L)
@@ -207,22 +276,31 @@ class VoiceRecognizerManager(
                             _state.value = VoiceEvent.Error(mapErrorPt(error), error)
                         }
                     }
-                    else -> {
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                         val combined = buildCombinedTranscript()
-                        if (combined.isNotBlank() && error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        if (combined.isNotBlank()) {
                             finalizeSessionInternal()
+                        } else if (continuousSessionWanted && consecutiveBusyErrors < 5) {
+                            consecutiveBusyErrors++
+                            val backoff = (350L * consecutiveBusyErrors).coerceAtMost(2000L)
+                            mainHandler.postDelayed(restartRunnable, backoff)
                         } else {
-                            sessionActive = false
-                            cancelPendingCallbacks()
-                            destroyRecognizerOnly()
-                            _state.value = VoiceEvent.Error(mapErrorPt(error), error)
+                            handleFatalOrRecoverableError(error, mapErrorPt(error))
                         }
+                    }
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        // Permissão em falta não deve entrar em ciclo de retry.
+                        stopInternal(disableContinuous = true)
+                        _state.value = VoiceEvent.Error(mapErrorPt(error), error)
+                    }
+                    else -> {
+                        handleFatalOrRecoverableError(error, mapErrorPt(error))
                     }
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                if (!sessionActive) return
+                if (!sessionActive || pausedForTts) return
                 val segment = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -241,6 +319,8 @@ class VoiceRecognizerManager(
                     val combined = buildCombinedTranscript()
                     if (combined.isNotBlank()) {
                         scheduleSilenceFinalizeOrRestart()
+                    } else if (continuousSessionWanted) {
+                        mainHandler.postDelayed(restartRunnable, 260L)
                     } else if (consecutiveNoMatchCount < 2) {
                         consecutiveNoMatchCount++
                         mainHandler.postDelayed(restartRunnable, 160L)
@@ -257,7 +337,7 @@ class VoiceRecognizerManager(
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-                if (!sessionActive) return
+                if (!sessionActive || pausedForTts) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -288,22 +368,37 @@ class VoiceRecognizerManager(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
                 (activeSilenceTimeoutMs * 0.75f).toLong().coerceAtLeast(900L)
             )
-            putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                1200L
-            )
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
         }
         try {
             sr.startListening(intent)
         } catch (e: Exception) {
+            handleFatalOrRecoverableError(
+                -2,
+                "Não foi possível iniciar o microfone em segundo plano: ${e.localizedMessage ?: "verifique permissões"}"
+            )
+        }
+    }
+
+    private fun handleFatalOrRecoverableError(code: Int, message: String) {
+        if (continuousSessionWanted && code in setOf(
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER,
+                SpeechRecognizer.ERROR_AUDIO
+            )
+        ) {
             sessionActive = false
             cancelPendingCallbacks()
             destroyRecognizerOnly()
-            _state.value = VoiceEvent.Error(
-                "Não foi possível iniciar o microfone em segundo plano: ${e.localizedMessage ?: "verifique permissões"}",
-                -2
-            )
+            _state.value = VoiceEvent.Listening
+            mainHandler.postDelayed(continuousResumeRunnable, 1500L)
+            return
         }
+        sessionActive = false
+        cancelPendingCallbacks()
+        destroyRecognizerOnly()
+        _state.value = VoiceEvent.Error(message, code)
     }
 
     private fun scheduleSilenceFinalizeOrRestart() {
@@ -315,7 +410,6 @@ class VoiceRecognizerManager(
             finalizeSessionInternal()
         } else {
             mainHandler.postDelayed(finalizeRunnable, remaining)
-            // Reabre uma nova passagem de escuta caso o utilizador retome antes do timeout.
             if (remaining > 350L) {
                 mainHandler.postDelayed(restartRunnable, 180L)
             }
@@ -331,11 +425,20 @@ class VoiceRecognizerManager(
             currentSegmentPartial = ""
         }
         val finalPhrase = buildCombinedTranscript().trim()
+        accumulatedSegments.clear()
         destroyRecognizerOnly()
         if (isMeaningfulSpeech(finalPhrase)) {
             lastVoiceTranscript = finalPhrase
             _state.value = VoiceEvent.Final(finalPhrase)
             onFinalTranscript(finalPhrase)
+            // Em modo contínuo, se o comando não desligar a escuta, será retomada
+            // via notifyCommandFinished() ou após o TTS concluir.
+            if (continuousSessionWanted && !pausedForTts) {
+                mainHandler.removeCallbacks(continuousResumeRunnable)
+                mainHandler.postDelayed(continuousResumeRunnable, 1800L)
+            }
+        } else if (continuousSessionWanted && !pausedForTts) {
+            mainHandler.postDelayed(continuousResumeRunnable, 300L)
         } else {
             _state.value = VoiceEvent.Error("Nenhuma frase válida detetada. Tente novamente.", 0)
         }
@@ -348,7 +451,6 @@ class VoiceRecognizerManager(
         if (last != null && last.equals(clean, ignoreCase = true)) {
             return
         }
-        // Evita duplicar se o reconhecedor reenviar prefixo igual ao segmento anterior.
         if (last != null && clean.startsWith(last, ignoreCase = true)) {
             accumulatedSegments[accumulatedSegments.lastIndex] = clean
         } else {
@@ -367,8 +469,13 @@ class VoiceRecognizerManager(
         }.replace(Regex("\\s+"), " ").trim()
     }
 
-    private fun stopInternal() {
+    private fun stopInternal(disableContinuous: Boolean) {
         sessionActive = false
+        pausedForTts = false
+        if (disableContinuous) {
+            continuousSessionWanted = false
+            _continuousActive.value = false
+        }
         cancelPendingCallbacks()
         accumulatedSegments.clear()
         currentSegmentPartial = ""
@@ -392,6 +499,7 @@ class VoiceRecognizerManager(
     private fun cancelPendingCallbacks() {
         mainHandler.removeCallbacks(finalizeRunnable)
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(continuousResumeRunnable)
     }
 
     private fun mapErrorPt(code: Int): String = when (code) {
@@ -415,17 +523,11 @@ class VoiceRecognizerManager(
         private const val MAX_TOTAL_SESSION_MS = 60_000L
         private const val VOICE_RMS_THRESHOLD_DB = 4.5f
 
-        /**
-         * Protege contra ruídos isolados, pontuação ou sílabas vazias.
-         */
         fun isMeaningfulSpeech(raw: String): Boolean {
             val lettersOrDigits = raw.count { it.isLetterOrDigit() }
             return lettersOrDigits >= 2
         }
 
-        /**
-         * Junta segmentos evitando repetições óbvias.
-         */
         fun mergeSegments(segments: List<String>): String {
             val result = mutableListOf<String>()
             segments.forEach { raw ->

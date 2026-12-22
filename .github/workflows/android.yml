@@ -1,4 +1,4 @@
-name: Android CI Build & Release
+name: Android Build (IA Ii)
 
 on:
   push:
@@ -46,7 +46,7 @@ jobs:
         uses: android-actions/setup-android@v3
         continue-on-error: true
 
-      - name: Ensure Android SDK environment & required packages (API 37.0 + fallback)
+      - name: Configure Android SDK, licenses, platforms & build-tools
         shell: bash
         run: |
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
@@ -73,16 +73,16 @@ jobs:
             echo "Installed SDK components:"
             ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools" 2>/dev/null || true
           else
-            echo "::warning::sdkmanager não encontrado no PATH; Gradle tentará descarregar o SDK automaticamente."
+            echo "::warning::sdkmanager não encontrado no PATH; o Gradle tentará obter os componentes automaticamente."
           fi
 
-      - name: Setup Gradle (provides fallback binary if wrapper fails)
+      - name: Setup Gradle with cache & fallback binary
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: Prepare .env and debug.keystore safely
+      - name: Prepare .env, debug.keystore & Gradle Wrapper permissions
         shell: bash
         run: |
           if [ ! -f .env ]; then
@@ -136,7 +136,13 @@ jobs:
             "$@"
             local rc=$?
             echo "::endgroup::"
-            if [ $rc -eq 0 ] && ls app/build/outputs/apk/debug/*.apk >/dev/null 2>&1; then
+            local apk_path="app/build/outputs/apk/debug/app-debug.apk"
+            if [ $rc -eq 0 ] && [ -s "$apk_path" ]; then
+              BUILD_OK=true
+              STRATEGY="$label"
+              return 0
+            fi
+            if [ $rc -eq 0 ] && find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -size +0c | grep -q .; then
               BUILD_OK=true
               STRATEGY="$label"
               return 0
@@ -153,24 +159,35 @@ jobs:
           fi
 
           if [ "$BUILD_OK" = false ] && [ -x ./gradlew ]; then
-            run_build "gradlew clean cache retry" ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+            run_build "gradlew no-cache refresh" ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           fi
 
           if [ "$BUILD_OK" = false ] && command -v gradle >/dev/null 2>&1; then
-            run_build "system gradle no-cache retry" gradle :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+            run_build "system gradle no-cache refresh" gradle :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           fi
 
           echo "debug_built=$BUILD_OK" >> "$GITHUB_OUTPUT"
           echo "debug_strategy=$STRATEGY" >> "$GITHUB_OUTPUT"
 
           if [ "$BUILD_OK" = true ]; then
-            echo "Debug APK built successfully via: $STRATEGY"
+            echo "Debug APK verificado (não vazio) via: $STRATEGY"
             ls -lh app/build/outputs/apk/debug/*.apk
             sha256sum app/build/outputs/apk/debug/*.apk
           else
-            echo "::error::Falha em todas as tentativas de compilação do Debug APK."
+            echo "::error::Falha em todas as tentativas de compilação ou APK vazio/ausente."
             exit 1
           fi
+
+      - name: Verify Debug APK integrity
+        if: steps.debug_apk.outputs.debug_built == 'true'
+        shell: bash
+        run: |
+          APK_COUNT=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -size +100k | wc -l)
+          if [ "$APK_COUNT" -lt 1 ]; then
+            echo "::error::APK gerado está ausente ou demasiado pequeno."
+            exit 1
+          fi
+          find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -exec ls -lh {} \;
 
       - name: Decode Release Keystore (if configured in GitHub Secrets)
         id: signing
@@ -190,7 +207,7 @@ jobs:
               echo "has_signing=false" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "Release signing secrets not configured — Debug APK ready for installation."
+            echo "Release signing secrets not configured — Debug APK pronto para instalação."
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -229,7 +246,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      - name: Run Unit & Robolectric Tests (non-blocking for APK delivery)
+      - name: Run Unit & Robolectric Tests
         id: unit_tests
         if: steps.debug_apk.outputs.debug_built == 'true'
         continue-on-error: true
@@ -242,7 +259,7 @@ jobs:
             gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           fi
 
-      - name: Run Android Lint (non-blocking for APK delivery)
+      - name: Run Android Lint
         id: lint_check
         if: steps.debug_apk.outputs.debug_built == 'true'
         continue-on-error: true

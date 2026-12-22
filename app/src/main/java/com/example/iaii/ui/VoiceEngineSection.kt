@@ -1,7 +1,6 @@
 package com.example.iaii.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -34,22 +33,25 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.VoiceOption
 import com.example.iaii.voice.VoiceProviderPreset
 
 /**
- * Secção independente e opcional de MOTORES DE VOZ.
- * Permite configurar chave encriptada, modelo, fornecedor e testar ligação HTTPS
- * sem afetar o funcionamento nativo gratuito da aplicação.
+ * Secção independente e opcional de MOTORES DE VOZ:
+ * Permite configurar chave encriptada, modelo, listar/escolher vozes naturais reais,
+ * testar ligação HTTPS e reproduzir amostra de voz natural (ElevenLabs / OpenAI / Custom).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceEngineSection(
     settings: UserSettings,
     maskedKey: String,
+    availableVoices: List<VoiceOption>,
     isTesting: Boolean,
     feedback: String?,
-    onSaveConfig: (providerId: String, baseUrl: String, model: String, enabled: Boolean, newApiKey: String?) -> Unit,
-    onTestConnection: (providerId: String, baseUrl: String, model: String, typedApiKey: String) -> Unit
+    onSaveConfig: (providerId: String, baseUrl: String, model: String, voiceId: String, enabled: Boolean, newApiKey: String?) -> Unit,
+    onTestConnection: (providerId: String, baseUrl: String, model: String, typedApiKey: String) -> Unit,
+    onPreviewVoice: (providerId: String, baseUrl: String, model: String, voiceId: String, typedApiKey: String) -> Unit
 ) {
     var selectedProviderId by remember(settings.voiceEngineProvider) {
         mutableStateOf(settings.voiceEngineProvider)
@@ -73,13 +75,22 @@ fun VoiceEngineSection(
             }
         )
     }
+    var voiceIdInput by remember(selectedProviderId, settings.voiceEngineVoiceId) {
+        mutableStateOf(
+            if (settings.voiceEngineProvider == selectedProviderId && settings.voiceEngineVoiceId.isNotBlank()) {
+                settings.voiceEngineVoiceId
+            } else {
+                preset.defaultVoiceId
+            }
+        )
+    }
     var apiKeyInput by remember(selectedProviderId) { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
 
     SectionCard {
         SectionHeader(
             title = "MOTORES DE VOZ (Opcional)",
-            subtitle = "Independente dos motores de IA. A app continua a funcionar com voz nativa Android sem chave."
+            subtitle = "Voz natural real via ElevenLabs, OpenAI ou endpoint compatível HTTPS. Chaves protegidas em AES-256."
         )
 
         Row(
@@ -87,9 +98,9 @@ fun VoiceEngineSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (settings.voiceEngineEnabled) "Motor externo ativo" else "Usar voz nativa Android",
+                    text = if (settings.voiceEngineEnabled) "Voz natural externa ativa" else "Usar voz nativa Android",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
@@ -101,7 +112,7 @@ fun VoiceEngineSection(
             Switch(
                 checked = settings.voiceEngineEnabled,
                 onCheckedChange = { enabled ->
-                    onSaveConfig(selectedProviderId, baseUrlInput, modelInput, enabled, null)
+                    onSaveConfig(selectedProviderId, baseUrlInput, modelInput, voiceIdInput, enabled, null)
                 },
                 modifier = Modifier.testTag("voice_engine_enabled_switch")
             )
@@ -118,6 +129,7 @@ fun VoiceEngineSection(
                         selectedProviderId = option.id
                         baseUrlInput = option.defaultBaseUrl
                         modelInput = option.defaultModel
+                        voiceIdInput = option.defaultVoiceId
                     },
                     label = { Text(option.displayName, style = MaterialTheme.typography.labelSmall) },
                     modifier = Modifier.testTag("voice_provider_${option.id}")
@@ -165,6 +177,45 @@ fun VoiceEngineSection(
                 .testTag("voice_engine_model_input")
         )
 
+        if (preset.supportsExternalTts) {
+            OutlinedTextField(
+                value = voiceIdInput,
+                onValueChange = { voiceIdInput = it },
+                label = { Text("ID da voz selecionada") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("voice_engine_voice_id_input")
+            )
+            val voicesToShow = if (availableVoices.isNotEmpty()) {
+                availableVoices
+            } else if (preset == VoiceProviderPreset.OPENAI) {
+                com.example.iaii.voice.VoiceApiTester.openAiStandardVoices
+            } else {
+                emptyList()
+            }
+            if (voicesToShow.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    voicesToShow.take(12).forEach { voice ->
+                        FilterChip(
+                            selected = voiceIdInput == voice.id,
+                            onClick = { voiceIdInput = voice.id },
+                            label = {
+                                Text(
+                                    text = if (voice.detail.isNotBlank()) "${voice.name} (${voice.detail})" else voice.name,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier.testTag("voice_option_${voice.id}")
+                        )
+                    }
+                }
+            }
+        }
+
         if (!feedback.isNullOrBlank()) {
             InlineNoticeBanner(
                 text = feedback,
@@ -189,25 +240,39 @@ fun VoiceEngineSection(
             ) {
                 Text(if (isTesting) "A testar..." else "Testar ligação")
             }
-            Button(
+            OutlinedButton(
                 onClick = {
-                    onSaveConfig(
-                        selectedProviderId,
-                        baseUrlInput,
-                        modelInput,
-                        settings.voiceEngineEnabled,
-                        if (apiKeyInput.isNotBlank()) apiKeyInput else null
-                    )
-                    apiKeyInput = ""
+                    onPreviewVoice(selectedProviderId, baseUrlInput, modelInput, voiceIdInput, apiKeyInput)
                 },
+                enabled = !isTesting,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
-                    .testTag("voice_engine_save_button"),
+                    .testTag("voice_engine_preview_button"),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("Guardar")
+                Text("Testar voz")
             }
+        }
+        Button(
+            onClick = {
+                onSaveConfig(
+                    selectedProviderId,
+                    baseUrlInput,
+                    modelInput,
+                    voiceIdInput,
+                    settings.voiceEngineEnabled,
+                    if (apiKeyInput.isNotBlank()) apiKeyInput else null
+                )
+                apiKeyInput = ""
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("voice_engine_save_button"),
+            shape = RoundedCornerShape(10.dp)
+        ) {
+            Text("Guardar configuração de voz")
         }
     }
 }

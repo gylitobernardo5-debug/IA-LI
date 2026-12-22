@@ -76,6 +76,12 @@ class FloatingOverlayService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_VOICE -> {
+                app.container.voiceRecognizerManager.stop()
+                app.container.executionCoordinator.setListeningState(false)
+                updateNotificationText("Voz contínua desligada. Toque no balão para falar.")
+                return START_STICKY
+            }
             ACTION_STOP_SERVICE -> {
                 stopSelf()
                 return START_NOT_STICKY
@@ -110,31 +116,43 @@ class FloatingOverlayService : Service() {
 
     private fun startForegroundSafely(statusText: String) {
         val notification = ServiceNotificationHelper.buildServiceNotification(this, statusText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val type = if (hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val type = if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification, type)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val type = if (hasMic) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    0
+                }
+                startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification, type)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification)
             }
-            startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification, type)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val type = if (hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } catch (_: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    ServiceNotificationHelper.NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
             } else {
-                0
+                startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification)
             }
-            startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification, type)
-        } else {
-            startForeground(ServiceNotificationHelper.NOTIFICATION_ID, notification)
         }
     }
 
@@ -323,7 +341,11 @@ class FloatingOverlayService : Service() {
                 return@attachDragBehavior
             }
             val current = app.container.commandQueue.state.value
-            if (app.container.voiceRecognizerManager.isSessionActive()) {
+            val cfg = app.container.preferencesRepository.settings.value
+            if (app.container.voiceRecognizerManager.isContinuousSessionActive()) {
+                app.container.voiceRecognizerManager.stop()
+                app.container.executionCoordinator.setListeningState(false)
+            } else if (app.container.voiceRecognizerManager.isSessionActive()) {
                 app.container.voiceRecognizerManager.finishManually()
             } else if (current == AssistantState.PLANNING ||
                 current == AssistantState.EXECUTING ||
@@ -333,11 +355,11 @@ class FloatingOverlayService : Service() {
                 app.container.voiceRecognizerManager.stop()
                 app.container.executionCoordinator.cancelCurrent()
             } else {
-                val cfg = app.container.preferencesRepository.settings.value
                 app.container.executionCoordinator.setListeningState(true)
                 app.container.voiceRecognizerManager.startListening(
                     languageTag = cfg.languageTag,
-                    silenceTimeoutMs = cfg.voiceSilenceTimeoutMs
+                    silenceTimeoutMs = cfg.voiceSilenceTimeoutMs,
+                    continuous = cfg.continuousVoiceMode
                 )
             }
         }
@@ -518,6 +540,7 @@ class FloatingOverlayService : Service() {
     companion object {
         const val ACTION_START = "com.example.iaii.OVERLAY_START"
         const val ACTION_STOP_SERVICE = "com.example.iaii.OVERLAY_STOP"
+        const val ACTION_STOP_VOICE = "com.example.iaii.OVERLAY_STOP_VOICE"
         const val ACTION_EMERGENCY_STOP = "com.example.iaii.OVERLAY_EMERGENCY_STOP"
         const val ACTION_UPDATE_POSITION = "com.example.iaii.OVERLAY_UPDATE_POSITION"
 

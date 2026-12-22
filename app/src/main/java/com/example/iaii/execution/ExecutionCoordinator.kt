@@ -7,7 +7,9 @@ import com.example.iaii.ai.AiRepository
 import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
+import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.NavigationDecision
+import com.example.iaii.navigation.ResolvedIntent
 import com.example.iaii.navigation.SmartNavigator
 import com.example.iaii.navigation.SmartWorkflows
 import com.example.iaii.storage.CommandLogDao
@@ -40,9 +42,10 @@ data class AssistantSnapshotUi(
 )
 
 /**
- * Coordena o ciclo completo:
- * VOZ/TEXTO -> FILA -> (PARAR prioritário) -> CONTEXTO -> PLANO -> VALIDAÇÃO -> SEGURANÇA
- * -> EXECUÇÃO (incluindo workflows Play Store, Likes Facebook, Vídeos contínuos) -> PRONTO.
+ * Coordena o ciclo autónomo completo:
+ * OBSERVAR -> COMPREENDER -> PLANEAR -> EXECUTAR -> VERIFICAR -> CONTINUAR.
+ * Nunca para depois de apenas abrir uma aplicação quando o utilizador pediu uma
+ * tarefa multi-passo (ex.: procurar e instalar na Play Store, pesquisar no YouTube).
  */
 class ExecutionCoordinator(
     private val aiRepository: AiRepository,
@@ -51,7 +54,9 @@ class ExecutionCoordinator(
     private val commandQueue: CommandQueue,
     private val commandLogDao: CommandLogDao,
     private val errorLogDao: ErrorLogDao,
-    private val speechOutputManager: SpeechOutputManager? = null
+    private val speechOutputManager: SpeechOutputManager? = null,
+    private val onCommandLifecycleFinished: (() -> Unit)? = null,
+    private val onStopListeningRequested: (() -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val smartWorkflows = SmartWorkflows(appDiscoveryManager)
@@ -61,6 +66,9 @@ class ExecutionCoordinator(
     private var currentCommandText: String = ""
     private var currentEngineUsed: String = ""
     private var currentExecutedCount: Int = 0
+    private var currentAutonomousStep: Int = 1
+    private var currentGoalCompleted: Boolean = true
+    private var currentStepOutcomes: MutableList<String> = mutableListOf()
 
     private val _uiState = MutableStateFlow(AssistantSnapshotUi())
     val uiState: StateFlow<AssistantSnapshotUi> = _uiState.asStateFlow()
@@ -71,15 +79,29 @@ class ExecutionCoordinator(
         val clean = commandText.trim()
         if (clean.isEmpty()) return
 
-        // Prioridade máxima: comando de paragem interrompe imediatamente loops contínuos e fila.
-        if (SmartWorkflows.isEmergencyStopPhrase(clean)) {
-            emergencyStop("Comando de paragem recebido: execução interrompida.")
-            return
+        // Intercepção prioritária: paragem imediata ou desligar microfone contínuo.
+        when (IntentUnderstanding.understand(clean)) {
+            ResolvedIntent.EmergencyStop -> {
+                emergencyStop("Comando de paragem recebido: execução interrompida.")
+                return
+            }
+            ResolvedIntent.StopListening -> {
+                onStopListeningRequested?.invoke()
+                commandQueue.setState(AssistantState.READY)
+                _uiState.value = _uiState.value.copy(
+                    state = AssistantState.READY,
+                    statusMessage = "Escuta contínua desligada.",
+                    lastReply = "Microfone desligado."
+                )
+                return
+            }
+            else -> Unit
         }
 
         when (val enq = commandQueue.enqueue(clean)) {
             is EnqueueResult.Rejected -> {
                 _uiState.value = _uiState.value.copy(statusMessage = enq.reason)
+                onCommandLifecycleFinished?.invoke()
             }
             is EnqueueResult.Added -> {
                 _uiState.value = _uiState.value.copy(
@@ -88,7 +110,7 @@ class ExecutionCoordinator(
                     statusMessage = if (executionJob?.isActive == true) {
                         "Comando adicionado à fila (posição ${enq.position})."
                     } else {
-                        "A iniciar processamento..."
+                        "A compreender pedido..."
                     }
                 )
                 if (executionJob?.isActive != true) {
@@ -107,6 +129,7 @@ class ExecutionCoordinator(
                 updateStatus("A executar ação confirmada...")
                 val resultMsg = executeSingleAction(pending.action)
                 currentExecutedCount++
+                currentStepOutcomes.add("${pending.action.action.wireName}: $resultMsg")
                 commandQueue.setState(AssistantState.VERIFYING)
                 updateStatus(resultMsg)
                 continueRemainingActions()
@@ -122,6 +145,7 @@ class ExecutionCoordinator(
         val pending = _uiState.value.pendingConfirmation ?: return
         _uiState.value = _uiState.value.copy(pendingConfirmation = null)
         remainingActions.clear()
+        currentGoalCompleted = true
         val msg = "Ação cancelada pelo utilizador (${pending.riskLabel})."
         scope.launch {
             commandLogDao.insert(
@@ -151,6 +175,7 @@ class ExecutionCoordinator(
         executionJob?.cancel()
         executionJob = null
         remainingActions.clear()
+        currentGoalCompleted = true
         commandQueue.completeActive()
         commandQueue.setState(AssistantState.READY)
         _uiState.value = _uiState.value.copy(
@@ -161,12 +186,14 @@ class ExecutionCoordinator(
             isContinuousLoopActive = false
         )
         speechOutputManager?.stop()
+        onCommandLifecycleFinished?.invoke()
     }
 
     fun emergencyStop(customMessage: String = "Paragem de emergência executada. Fila limpa.") {
         executionJob?.cancel()
         executionJob = null
         remainingActions.clear()
+        currentGoalCompleted = true
         commandQueue.clearAllAndReset(AssistantState.READY)
         speechOutputManager?.stop()
         _uiState.value = _uiState.value.copy(
@@ -180,10 +207,8 @@ class ExecutionCoordinator(
     }
 
     fun setListeningState(active: Boolean, partialText: String = "") {
-        // Se um loop contínuo estiver ativo e o utilizador começar a ouvir, permite dizer PARAR sem matar
-        // antes do reconhecimento; só cancela execuções normais ao iniciar nova escuta.
         if (executionJob?.isActive == true && active && !_uiState.value.isContinuousLoopActive) {
-            cancelCurrent()
+            return
         }
         val nextState = if (active) AssistantState.LISTENING else AssistantState.READY
         if (!_uiState.value.isContinuousLoopActive) {
@@ -193,7 +218,7 @@ class ExecutionCoordinator(
             state = if (_uiState.value.isContinuousLoopActive && active) AssistantState.LISTENING else nextState,
             lastTranscript = if (partialText.isNotBlank()) partialText else _uiState.value.lastTranscript,
             statusMessage = if (active) {
-                if (partialText.isNotBlank()) "A ouvir: $partialText" else "A ouvir em Português..."
+                if (partialText.isNotBlank()) "A ouvir: $partialText" else "A ouvir continuamente..."
             } else {
                 if (_uiState.value.isContinuousLoopActive) {
                     "Loop de vídeos ativo — diz PARAR para interromper."
@@ -224,82 +249,111 @@ class ExecutionCoordinator(
                 queuedCount = 0,
                 isContinuousLoopActive = false
             )
+            onCommandLifecycleFinished?.invoke()
             return
         }
         currentCommandText = next.text
         currentExecutedCount = 0
         currentEngineUsed = ""
+        currentAutonomousStep = 1
+        currentGoalCompleted = true
+        currentStepOutcomes.clear()
 
         executionJob = scope.launch {
             try {
-                commandQueue.setState(AssistantState.PLANNING)
-                _uiState.value = _uiState.value.copy(
-                    state = AssistantState.PLANNING,
-                    lastTranscript = next.text,
-                    statusMessage = "A interpretar pedido e estrutura acessível...",
-                    queuedCount = commandQueue.size()
-                )
-
-                val accessibility = IaIiAccessibilityService.instance
-                val rawSnapshot = accessibility?.captureCurrentSnapshot()
-                val sanitizedSnapshot = rawSnapshot?.let { PrivacySanitizer.sanitizeSnapshot(it) }
-                val screenSummary = sanitizedSnapshot?.toCompactTextSummary()
-
-                val allApps = appDiscoveryManager.getAllApps()
-                val relevantApps = AppFuzzyMatcher.findRelevantCandidates(next.text, allApps, limit = 6)
-                    .map { it.app }
-
-                recordHistory("user", next.text)
-
-                when (val outcome = aiRepository.planCommand(
-                    command = next.text,
-                    sanitizedScreenSummary = screenSummary,
-                    relevantApps = relevantApps,
-                    recentHistory = conversationHistory.toList()
-                )) {
-                    is AiPlanOutcome.AllFailed -> {
-                        handleFailure(outcome.message)
-                    }
-                    is AiPlanOutcome.Success -> {
-                        val plan = outcome.plan
-                        currentEngineUsed = "${plan.engineName} (${plan.modelUsed})"
-                        val replyText = if (plan.needsClarification && plan.clarificationQuestion.isNotBlank()) {
-                            plan.clarificationQuestion
-                        } else {
-                            plan.reply
-                        }
-                        recordHistory("assistant", replyText)
-
-                        _uiState.value = _uiState.value.copy(
-                            activeEngineLabel = currentEngineUsed,
-                            lastReply = replyText,
-                            activeNotice = plan.notice,
-                            statusMessage = if (outcome.fallbackUsed) {
-                                "Motor alternativo acionado: ${plan.engineName}."
-                            } else {
-                                replyText
-                            }
-                        )
-
-                        if (preferencesRepository.settings.value.ttsEnabled) {
-                            speechOutputManager?.speak(replyText)
-                        }
-
-                        if (plan.needsClarification || plan.actions.isEmpty()) {
-                            finishCommand("CONCLUIDO", replyText)
-                            return@launch
-                        }
-
-                        remainingActions = ArrayDeque(plan.actions)
-                        continueRemainingActions()
-                    }
+                // 1) COMPREENSÃO NATURAL DIRETA: workflows multi-passo completos (não dependem só do LLM).
+                val directIntent = IntentUnderstanding.understand(next.text)
+                val directPlan = IntentUnderstanding.toActionPlan(directIntent)
+                if (directPlan != null) {
+                    applyPlanAndRun(directPlan, fallbackUsed = false)
+                    return@launch
                 }
+
+                // 2) CICLO AUTÓNOMO COM IA: OBSERVAR -> PLANEAR -> EXECUTAR -> VERIFICAR -> CONTINUAR
+                planAndExecuteAutonomousStep()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFailure(e.localizedMessage ?: "Erro inesperado ao processar comando.")
             }
         }
+    }
+
+    private suspend fun planAndExecuteAutonomousStep() {
+        commandQueue.setState(AssistantState.PLANNING)
+        _uiState.value = _uiState.value.copy(
+            state = AssistantState.PLANNING,
+            lastTranscript = currentCommandText,
+            statusMessage = if (currentAutonomousStep == 1) {
+                "A observar ecrã e planear tarefa..."
+            } else {
+                "A continuar tarefa (passo $currentAutonomousStep/$MAX_AUTONOMOUS_STEPS)..."
+            },
+            queuedCount = commandQueue.size()
+        )
+
+        val accessibility = IaIiAccessibilityService.instance
+        val rawSnapshot = accessibility?.captureCurrentSnapshot()
+        val sanitizedSnapshot = rawSnapshot?.let { PrivacySanitizer.sanitizeSnapshot(it) }
+        val screenSummary = sanitizedSnapshot?.toCompactTextSummary()
+
+        val allApps = appDiscoveryManager.getAllApps()
+        val relevantApps = AppFuzzyMatcher.findRelevantCandidates(currentCommandText, allApps, limit = 6)
+            .map { it.app }
+
+        if (currentAutonomousStep == 1) {
+            recordHistory("user", currentCommandText)
+        }
+
+        when (
+            val outcome = aiRepository.planCommand(
+                command = currentCommandText,
+                sanitizedScreenSummary = screenSummary,
+                relevantApps = relevantApps,
+                recentHistory = conversationHistory.toList(),
+                stepIndex = currentAutonomousStep,
+                maxSteps = MAX_AUTONOMOUS_STEPS,
+                previousStepOutcomes = currentStepOutcomes.toList()
+            )
+        ) {
+            is AiPlanOutcome.AllFailed -> handleFailure(outcome.message)
+            is AiPlanOutcome.Success -> applyPlanAndRun(outcome.plan, outcome.fallbackUsed)
+        }
+    }
+
+    private suspend fun applyPlanAndRun(plan: ActionPlan, fallbackUsed: Boolean) {
+        currentEngineUsed = "${plan.engineName} (${plan.modelUsed})"
+        currentGoalCompleted = plan.goalCompleted
+
+        val replyText = if (plan.needsClarification && plan.clarificationQuestion.isNotBlank()) {
+            plan.clarificationQuestion
+        } else {
+            plan.reply
+        }
+        recordHistory("assistant", replyText)
+
+        _uiState.value = _uiState.value.copy(
+            activeEngineLabel = currentEngineUsed,
+            lastReply = replyText,
+            activeNotice = plan.notice,
+            statusMessage = if (fallbackUsed) {
+                "Motor alternativo acionado: ${plan.engineName}."
+            } else {
+                replyText
+            }
+        )
+
+        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1) {
+            speechOutputManager?.speak(replyText)
+        }
+
+        if (plan.needsClarification || plan.actions.isEmpty()) {
+            finishCommand("CONCLUIDO", replyText)
+            return
+        }
+
+        remainingActions = ArrayDeque(plan.actions)
+        continueRemainingActions()
     }
 
     private suspend fun continueRemainingActions() {
@@ -346,14 +400,33 @@ class ExecutionCoordinator(
                     updateStatus("A executar: ${action.action.wireName} ${action.target}".trim())
                     val result = executeSingleAction(action)
                     currentExecutedCount++
+                    currentStepOutcomes.add("${action.action.wireName}: $result")
                     commandQueue.setState(AssistantState.VERIFYING)
                     updateStatus(result)
-                    delay(260L)
+                    delay(320L)
                 }
             }
         }
 
-        finishCommand("CONCLUIDO", _uiState.value.lastReply.ifBlank { "Operação concluída." })
+        // VERIFICAR -> CONTINUAR: se o plano marcou goal_completed=false e há limite restante,
+        // observa o novo ecrã e prossegue até concluir o objetivo do utilizador!
+        val isDirectWorkflow = currentEngineUsed.startsWith("Compreensão Natural")
+        if (!currentGoalCompleted &&
+            !isDirectWorkflow &&
+            currentAutonomousStep < MAX_AUTONOMOUS_STEPS &&
+            IaIiAccessibilityService.instance != null
+        ) {
+            currentAutonomousStep++
+            delay(650L)
+            planAndExecuteAutonomousStep()
+            return
+        }
+
+        val finalSummary = _uiState.value.lastReply.ifBlank { "Operação concluída." }
+        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep > 1) {
+            speechOutputManager?.speak(finalSummary)
+        }
+        finishCommand("CONCLUIDO", finalSummary)
     }
 
     private suspend fun executeSingleAction(action: PlannedAction): String {
@@ -370,6 +443,7 @@ class ExecutionCoordinator(
                     is AppMatchResult.Ambiguous -> {
                         val names = match.candidates.joinToString(", ") { it.label }
                         remainingActions.clear()
+                        currentGoalCompleted = true
                         "Encontrei várias aplicações parecidas: $names. Qual pretendes abrir?"
                     }
                     AppMatchResult.NotFound -> {
@@ -439,11 +513,25 @@ class ExecutionCoordinator(
             ActionType.PLAYSTORE_INSTALL -> {
                 val outcome = smartWorkflows.runPlayStoreInstall(action.target) { updateStatus(it) }
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
+                outcome.message
+            }
+            ActionType.SEARCH_IN_APP -> {
+                val outcome = smartWorkflows.runSearchInApp(action.target, action.text) { updateStatus(it) }
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
                 outcome.message
             }
             ActionType.LIKE_VISIBLE_POSTS -> {
                 val outcome = smartWorkflows.runFacebookLikeVisible(maxLikes = 5) { updateStatus(it) }
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
                 outcome.message
             }
             ActionType.CONTINUOUS_VIDEO_NEXT -> {
@@ -554,7 +642,11 @@ class ExecutionCoordinator(
             queuedCount = commandQueue.size(),
             isContinuousLoopActive = false
         )
+        if (preferencesRepository.settings.value.ttsEnabled) {
+            speechOutputManager?.speak(message)
+        }
         commandQueue.completeActive()
+        onCommandLifecycleFinished?.invoke()
     }
 
     private fun updateStatus(message: String) {
@@ -570,5 +662,9 @@ class ExecutionCoordinator(
         while (conversationHistory.size > 8) {
             conversationHistory.removeFirst()
         }
+    }
+
+    companion object {
+        const val MAX_AUTONOMOUS_STEPS = 8
     }
 }

@@ -85,6 +85,7 @@ fun IaIiApp(
     val testingSingleModelKey by viewModel.testingSingleModelKey.collectAsStateWithLifecycle()
     val batchTestProgress by viewModel.batchTestProgress.collectAsStateWithLifecycle()
     val voiceKeyMasked by viewModel.voiceKeyMasked.collectAsStateWithLifecycle()
+    val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val testingVoiceEngine by viewModel.testingVoiceEngine.collectAsStateWithLifecycle()
     val voiceEngineFeedback by viewModel.voiceEngineFeedback.collectAsStateWithLifecycle()
     val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
@@ -262,6 +263,7 @@ fun IaIiApp(
                             notificationGranted = viewModel.isNotificationGranted(),
                             overlayRunning = overlayRunning,
                             voiceKeyMasked = voiceKeyMasked,
+                            availableVoices = availableVoices,
                             testingVoiceEngine = testingVoiceEngine,
                             voiceEngineFeedback = voiceEngineFeedback,
                             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
@@ -273,6 +275,7 @@ fun IaIiApp(
                             onUpdateFloatingPosition = viewModel::updateFloatingPosition,
                             onResetFloatingPosition = viewModel::resetFloatingPosition,
                             onSetTtsEnabled = viewModel::setTtsEnabled,
+                            onSetContinuousVoiceMode = viewModel::setContinuousVoiceMode,
                             onSetRequireConfirmation = viewModel::setRequireConfirmation,
                             onSetAutonomousMode = viewModel::setAutonomousMode,
                             onSetVoiceSilenceTimeoutMs = viewModel::setVoiceSilenceTimeoutMs,
@@ -280,6 +283,7 @@ fun IaIiApp(
                             onSetLanguageTag = viewModel::setLanguageTag,
                             onSaveVoiceEngineConfig = viewModel::saveVoiceEngineConfig,
                             onTestVoiceEngine = viewModel::testVoiceApiConnection,
+                            onPreviewVoiceEngine = viewModel::previewVoiceEngine,
                             modifier = contentModifier
                         )
                     }

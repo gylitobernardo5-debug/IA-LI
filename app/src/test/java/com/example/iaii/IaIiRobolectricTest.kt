@@ -2,10 +2,13 @@ package com.example.iaii
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import com.example.R
 import com.example.iaii.engines.EngineConfig
@@ -156,13 +159,17 @@ class IaIiRobolectricTest {
                     onSetVoiceSilenceTimeoutMs = {},
                     onSetMaxNavSteps = {},
                     onSetLanguageTag = {},
-                    onSaveVoiceEngineConfig = { _, _, _, _, _ -> },
+                    onSaveVoiceEngineConfig = { _, _, _, _, _, _ -> },
                     onTestVoiceEngine = { _, _, _, _ -> }
                 )
             }
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("open_accessibility_settings_button").assertIsDisplayed()
+        composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("continuous_voice_switch"))
+        composeTestRule.onNodeWithTag("continuous_voice_switch").assertIsDisplayed()
+        composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("voice_engine_preview_button"))
+        composeTestRule.onNodeWithTag("voice_engine_preview_button").assertIsDisplayed()
         assertTrue(EngineType.GOOGLE_GEMINI.requiresUserKey)
         assertTrue(EngineType.GOOGLE_GEMINI.defaultBaseUrl.startsWith("https://"))
         assertTrue(EngineType.GROQ.requiresUserKey)

@@ -14,7 +14,7 @@ import com.example.iaii.settings.FloatingOverlayService
 
 /**
  * Gere canal e notificação persistente do serviço em primeiro plano da IA Ii,
- * incluindo ação direta de paragem imediata.
+ * incluindo ações diretas de desligar voz contínua e paragem imediata.
  */
 object ServiceNotificationHelper {
     const val CHANNEL_ID = "iaii_assistant_service"
@@ -50,6 +50,16 @@ object ServiceNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val micOffIntent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_STOP_VOICE
+        }
+        val micOffPending = PendingIntent.getService(
+            context,
+            2,
+            micOffIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stopIntent = Intent(context, FloatingOverlayService::class.java).apply {
             action = FloatingOverlayService.ACTION_EMERGENCY_STOP
         }
@@ -67,6 +77,11 @@ object ServiceNotificationHelper {
             .setContentIntent(openPending)
             .setOngoing(true)
             .setSilent(true)
+            .addAction(
+                android.R.drawable.ic_lock_silent_mode,
+                context.getString(R.string.notification_action_mic_off),
+                micOffPending
+            )
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 context.getString(R.string.notification_action_stop),

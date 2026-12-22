@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.VoiceOption
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -38,6 +39,7 @@ fun SettingsScreen(
     notificationGranted: Boolean,
     overlayRunning: Boolean,
     voiceKeyMasked: String,
+    availableVoices: List<VoiceOption> = emptyList(),
     testingVoiceEngine: Boolean,
     voiceEngineFeedback: String?,
     onOpenAccessibilitySettings: () -> Unit,
@@ -49,13 +51,15 @@ fun SettingsScreen(
     onUpdateFloatingPosition: (FloatingButtonPosition) -> Unit,
     onResetFloatingPosition: () -> Unit,
     onSetTtsEnabled: (Boolean) -> Unit,
+    onSetContinuousVoiceMode: (Boolean) -> Unit = {},
     onSetRequireConfirmation: (Boolean) -> Unit,
     onSetAutonomousMode: (Boolean) -> Unit,
     onSetVoiceSilenceTimeoutMs: (Long) -> Unit,
     onSetMaxNavSteps: (Int) -> Unit,
     onSetLanguageTag: (String) -> Unit,
-    onSaveVoiceEngineConfig: (String, String, String, Boolean, String?) -> Unit,
+    onSaveVoiceEngineConfig: (String, String, String, String, Boolean, String?) -> Unit,
     onTestVoiceEngine: (String, String, String, String) -> Unit,
+    onPreviewVoiceEngine: (String, String, String, String, String) -> Unit = { _, _, _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -239,6 +243,26 @@ fun SettingsScreen(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Escuta contínua (sem carregar novamente)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Mantém o microfone pronto para vários comandos seguidos, mesmo após responder ou ficar em silêncio.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.continuousVoiceMode,
+                        onCheckedChange = onSetContinuousVoiceMode,
+                        modifier = Modifier.testTag("continuous_voice_switch")
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column {
                     val secondsLabel = String.format(Locale.US, "%.1fs", settings.voiceSilenceTimeoutMs / 1000f)
                     Text(
@@ -346,10 +370,12 @@ fun SettingsScreen(
             VoiceEngineSection(
                 settings = settings,
                 maskedKey = voiceKeyMasked,
+                availableVoices = availableVoices,
                 isTesting = testingVoiceEngine,
                 feedback = voiceEngineFeedback,
                 onSaveConfig = onSaveVoiceEngineConfig,
-                onTestConnection = onTestVoiceEngine
+                onTestConnection = onTestVoiceEngine,
+                onPreviewVoice = onPreviewVoiceEngine
             )
         }
     }

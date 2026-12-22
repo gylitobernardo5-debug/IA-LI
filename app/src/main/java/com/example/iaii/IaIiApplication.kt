@@ -33,7 +33,11 @@ class AppContainer(context: Context) {
     val appDiscoveryManager = AppDiscoveryManager(appContext, database.appIndexDao())
     val diagnosticsManager = DiagnosticsManager(appContext)
     val commandQueue = CommandQueue()
-    val speechOutputManager = SpeechOutputManager(appContext)
+    val speechOutputManager = SpeechOutputManager(
+        context = appContext,
+        preferencesRepository = preferencesRepository,
+        secureKeyRepository = secureKeyRepository
+    )
 
     val aiOrchestrator = AiOrchestrator(
         engineRegistry = engineRegistry,
@@ -41,27 +45,44 @@ class AppContainer(context: Context) {
         errorLogDao = database.errorLogDao()
     )
 
-    val executionCoordinator = ExecutionCoordinator(
+    val voiceRecognizerManager: VoiceRecognizerManager = VoiceRecognizerManager(appContext) { transcript ->
+        executionCoordinator.submitCommand(transcript)
+    }
+
+    val executionCoordinator: ExecutionCoordinator = ExecutionCoordinator(
         aiRepository = aiOrchestrator,
         appDiscoveryManager = appDiscoveryManager,
         preferencesRepository = preferencesRepository,
         commandQueue = commandQueue,
         commandLogDao = database.commandLogDao(),
         errorLogDao = database.errorLogDao(),
-        speechOutputManager = speechOutputManager
+        speechOutputManager = speechOutputManager,
+        onCommandLifecycleFinished = {
+            voiceRecognizerManager.notifyCommandFinished()
+        },
+        onStopListeningRequested = {
+            voiceRecognizerManager.stop()
+        }
     )
-
-    val voiceRecognizerManager = VoiceRecognizerManager(appContext) { transcript ->
-        executionCoordinator.submitCommand(transcript)
-    }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     init {
+        // Evita eco do próprio assistente: pausa a escuta contínua durante a fala TTS
+        // e retoma automaticamente assim que termina de responder.
+        speechOutputManager.onSpeakingChanged = { speaking ->
+            if (speaking) {
+                voiceRecognizerManager.pauseForSpeaking()
+            } else {
+                voiceRecognizerManager.resumeAfterSpeaking(delayMs = 350L)
+            }
+        }
+
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             engineRegistry.ensureDefaultsSeeded()
             appDiscoveryManager.refreshIndex()
         }
+
         appScope.launch {
             voiceRecognizerManager.state.collect { event ->
                 when (event) {

@@ -3,9 +3,10 @@
     <string name="accessibility_service_label">IA Ii — Leitura Acessível</string>
     <string name="accessibility_service_description">Permite que a IA Ii leia apenas a estrutura acessível do ecrã (textos, botões, separadores e listas) e execute gestos autorizados para cumprir comandos de voz. Nunca tira fotografias nem capturas de ecrã.</string>
     <string name="notification_channel_name">Serviço do Assistente IA Ii</string>
-    <string name="notification_channel_description">Mantém o botão flutuante estático e permite interromper imediatamente qualquer operação em curso.</string>
+    <string name="notification_channel_description">Mantém o balão flutuante e a escuta contínua ativos em segundo plano com paragem imediata.</string>
     <string name="notification_title">IA Ii ativa</string>
-    <string name="notification_text_ready">Pronta para comandos de voz. Botão flutuante fixo.</string>
+    <string name="notification_text_ready">Pronta para comandos contínuos por voz. Balão arrastável.</string>
+    <string name="notification_action_mic_off">Desligar voz</string>
     <string name="notification_action_stop">Parar agora</string>
     <string name="firebase_gemini_notice">Nenhum motor de IA está configurado. Abra o separador Motores e adicione a sua API Key do Google Gemini, Groq, Cerebras, OpenRouter ou Hugging Face (guardada localmente com encriptação AES-256).</string>
 

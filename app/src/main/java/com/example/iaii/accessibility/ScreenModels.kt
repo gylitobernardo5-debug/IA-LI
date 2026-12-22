@@ -99,7 +99,9 @@ data class ScreenElement(
     companion object {
         private val searchKeywords = listOf(
             "search", "pesquis", "procur", "buscar", "lupa", "magnif", "ic_search",
-            "action_search", "find_button", "query", "explore"
+            "action_search", "menu_search", "search_bar", "search_box", "search_edit",
+            "search_button", "search_icon", "find_button", "query", "explore",
+            "menu_item_1"
         )
         private val likeKeywords = listOf(
             "like", "gostar", "gosto", "curtir", "curtida", "thumb", "polegar",

@@ -40,6 +40,11 @@ object ActionValidator {
                     return ActionValidationResult.Rejected("playstore_install requer o nome da aplicação a procurar.")
                 }
             }
+            ActionType.SEARCH_IN_APP -> {
+                if (action.target.isBlank() || action.text.isBlank()) {
+                    return ActionValidationResult.Rejected("search_in_app requer a aplicação (target) e o texto a pesquisar (text).")
+                }
+            }
             ActionType.FIND_AND_CLICK, ActionType.LONG_CLICK, ActionType.VERIFY_ELEMENT -> {
                 if (action.target.isBlank()) {
                     return ActionValidationResult.Rejected("${action.action.wireName} requer o texto ou descrição do elemento.")

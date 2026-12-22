@@ -23,6 +23,7 @@ import com.example.iaii.storage.UserSettings
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceConnectionResult
 import com.example.iaii.voice.VoiceEvent
+import com.example.iaii.voice.VoiceOption
 import com.example.iaii.voice.VoiceProviderPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -99,6 +100,9 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     private val _testingVoiceEngine = MutableStateFlow(false)
     val testingVoiceEngine: StateFlow<Boolean> = _testingVoiceEngine.asStateFlow()
 
+    private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
+    val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
+
     private val _voiceKeyMasked = MutableStateFlow(loadVoiceMaskedKey())
     val voiceKeyMasked: StateFlow<String> = _voiceKeyMasked.asStateFlow()
 
@@ -137,7 +141,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     fun startOrCancelVoice() {
         val current = container.commandQueue.state.value
         val voice = voiceEvent.value
-        if (container.voiceRecognizerManager.isSessionActive() ||
+        if (container.voiceRecognizerManager.isContinuousSessionActive() ||
+            container.voiceRecognizerManager.isSessionActive() ||
             voice is VoiceEvent.Listening ||
             voice is VoiceEvent.Partial
         ) {
@@ -151,7 +156,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             _engineFeedback.value = null
             container.voiceRecognizerManager.startListening(
                 languageTag = settings.value.languageTag,
-                silenceTimeoutMs = settings.value.voiceSilenceTimeoutMs
+                silenceTimeoutMs = settings.value.voiceSilenceTimeoutMs,
+                continuous = settings.value.continuousVoiceMode
             )
         }
     }
@@ -330,6 +336,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         providerId: String,
         baseUrl: String,
         model: String,
+        voiceId: String,
         enabled: Boolean,
         newApiKey: String?
     ) {
@@ -344,6 +351,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                 voiceEngineProvider = preset.id,
                 voiceEngineBaseUrl = cleanUrl,
                 voiceEngineModel = model.trim().ifBlank { preset.defaultModel },
+                voiceEngineVoiceId = voiceId.trim().ifBlank { preset.defaultVoiceId },
                 voiceEngineEnabled = enabled
             )
         }
@@ -376,6 +384,12 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             }
             when (val res = VoiceApiTester.testConnection(preset, baseUrl, keyToUse, model)) {
                 is VoiceConnectionResult.Ok -> {
+                    _availableVoices.value = res.voices
+                    if (res.voices.isNotEmpty() && settings.value.voiceEngineVoiceId.isBlank()) {
+                        container.preferencesRepository.update {
+                            it.copy(voiceEngineVoiceId = res.voices.first().id)
+                        }
+                    }
                     _voiceEngineFeedback.value = if (res.latencyMs > 0) {
                         "${res.message} (${res.latencyMs}ms)"
                     } else {
@@ -383,9 +397,35 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                     }
                 }
                 is VoiceConnectionResult.Error -> {
+                    _availableVoices.value = emptyList()
                     _voiceEngineFeedback.value = res.message
                 }
             }
+            _testingVoiceEngine.value = false
+        }
+    }
+
+    fun previewVoiceEngine(
+        providerId: String,
+        baseUrl: String,
+        model: String,
+        voiceId: String,
+        typedApiKey: String
+    ) {
+        viewModelScope.launch {
+            _testingVoiceEngine.value = true
+            val preset = VoiceProviderPreset.fromId(providerId)
+            val keyToUse = typedApiKey.trim().ifBlank {
+                container.secureKeyRepository.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT)
+            }
+            val msg = container.speechOutputManager.previewExternalVoice(
+                preset = preset,
+                baseUrl = baseUrl,
+                apiKey = keyToUse,
+                model = model,
+                voiceId = voiceId
+            )
+            _voiceEngineFeedback.value = msg
             _testingVoiceEngine.value = false
         }
     }
@@ -459,6 +499,13 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setTtsEnabled(enabled: Boolean) {
         container.preferencesRepository.update { it.copy(ttsEnabled = enabled) }
+    }
+
+    fun setContinuousVoiceMode(enabled: Boolean) {
+        container.preferencesRepository.update { it.copy(continuousVoiceMode = enabled) }
+        if (!enabled) {
+            container.voiceRecognizerManager.stop()
+        }
     }
 
     fun setRequireConfirmation(enabled: Boolean) {
