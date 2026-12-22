@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">IA Ii</string>
+    <string name="accessibility_service_label">IA Ii — Leitura Acessível</string>
+    <string name="accessibility_service_description">Permite que a IA Ii leia apenas a estrutura acessível do ecrã (textos, botões, separadores e listas) e execute gestos autorizados para cumprir comandos de voz. Nunca tira fotografias nem capturas de ecrã.</string>
+    <string name="notification_channel_name">Serviço do Assistente IA Ii</string>
+    <string name="notification_channel_description">Mantém o botão flutuante estático e permite interromper imediatamente qualquer operação em curso.</string>
+    <string name="notification_title">IA Ii ativa</string>
+    <string name="notification_text_ready">Pronta para comandos de voz. Botão flutuante fixo.</string>
+    <string name="notification_action_stop">Parar agora</string>
+    <string name="firebase_gemini_notice">Nenhum motor de IA está configurado. Abra o separador Motores e adicione a sua API Key do Google Gemini, Groq, Cerebras, OpenRouter ou Hugging Face (guardada localmente com encriptação AES-256).</string>
+
+    <!-- Navegação -->
+    <string name="nav_assistant">Assistente</string>
+    <string name="nav_engines">Motores</string>
+    <string name="nav_apps">Aplicações</string>
+    <string name="nav_diagnostics">Diagnóstico</string>
+    <string name="nav_settings">Definições</string>
+
+    <!-- Estados -->
+    <string name="state_off">Desativado</string>
+    <string name="state_checking">A verificar</string>
+    <string name="state_ready">Pronto</string>
+    <string name="state_listening">A ouvir</string>
+    <string name="state_planning">A planear</string>
+    <string name="state_executing">A executar</string>
+    <string name="state_verifying">A verificar resultado</string>
+    <string name="state_recovering">A recuperar</string>
+    <string name="state_error">Erro</string>
+
+    <!-- Segurança e acessibilidade -->
+    <string name="cd_voice_button">Iniciar ou cancelar comando de voz</string>
+    <string name="cd_emergency_stop">Paragem de emergência</string>
+    <string name="cd_floating_button">Botão flutuante estático IA Ii</string>
+    <string name="cd_send_command">Executar comando escrito</string>
+    <string name="cd_refresh_index">Atualizar índice de aplicações</string>
+    <string name="cd_back">Voltar</string>
+    <string name="cd_toggle_visibility">Mostrar ou ocultar chave de API</string>
+</resources>

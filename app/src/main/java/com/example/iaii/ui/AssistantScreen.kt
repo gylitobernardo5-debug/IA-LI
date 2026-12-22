@@ -1,0 +1,416 @@
+package com.example.iaii.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.AccessibilityNew
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.iaii.execution.AssistantSnapshotUi
+import com.example.iaii.execution.AssistantState
+import com.example.iaii.storage.CommandLogEntity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun AssistantScreen(
+    uiState: AssistantSnapshotUi,
+    accessibilityConnected: Boolean,
+    hasRealEngineConfigured: Boolean,
+    commandLogs: List<CommandLogEntity>,
+    onStartOrCancelVoice: () -> Unit,
+    onSubmitTextCommand: (String) -> Unit,
+    onEmergencyStop: () -> Unit,
+    onReadScreenNow: () -> String,
+    onClearHistory: () -> Unit,
+    onOpenEngines: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var typedCommand by remember { mutableStateOf("") }
+    var screenPreview by remember { mutableStateOf<String?>(null) }
+    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    val isBusy = uiState.state in setOf(
+        AssistantState.LISTENING,
+        AssistantState.PLANNING,
+        AssistantState.EXECUTING,
+        AssistantState.VERIFYING,
+        AssistantState.RECOVERING
+    )
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "IA Ii",
+                        style = MaterialTheme.typography.displaySmall,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = "Controlo inteligente por voz · pt-MZ",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                StatusPill(
+                    state = uiState.state,
+                    modifier = Modifier.testTag("assistant_state_pill")
+                )
+            }
+        }
+
+        if (!hasRealEngineConfigured || uiState.activeNotice != null) {
+            item {
+                InlineNoticeBanner(
+                    text = uiState.activeNotice ?: stringResource(R.string.firebase_gemini_notice)
+                )
+            }
+        }
+
+        item {
+            SectionCard {
+                Text(
+                    text = uiState.statusMessage,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.testTag("assistant_status_message")
+                )
+                if (uiState.lastTranscript.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                text = "COMANDO",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = uiState.lastTranscript,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+                if (uiState.activeEngineLabel.isNotBlank() || uiState.queuedCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (uiState.activeEngineLabel.isNotBlank()) {
+                            Text(
+                                text = "Motor: ${uiState.activeEngineLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (uiState.queuedCount > 0) {
+                            Text(
+                                text = "Fila: ${uiState.queuedCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onStartOrCancelVoice,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .testTag("voice_action_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isBusy) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isBusy) Icons.Filled.Close else Icons.Filled.Mic,
+                            contentDescription = stringResource(R.string.cd_voice_button),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isBusy) "Cancelar" else "Falar agora",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onEmergencyStop,
+                        modifier = Modifier
+                            .height(52.dp)
+                            .testTag("emergency_stop_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = stringResource(R.string.cd_emergency_stop),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Parar",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Comando escrito",
+                    subtitle = "Útil em ambientes silenciosos ou para validar a fila FIFO"
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = typedCommand,
+                        onValueChange = { typedCommand = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("command_input_field"),
+                        placeholder = { Text("Ex: Abre o WhatsApp ou procura segurança") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    Button(
+                        onClick = {
+                            if (typedCommand.isNotBlank()) {
+                                onSubmitTextCommand(typedCommand)
+                                typedCommand = ""
+                            }
+                        },
+                        enabled = typedCommand.isNotBlank(),
+                        modifier = Modifier
+                            .height(56.dp)
+                            .testTag("send_command_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = stringResource(R.string.cd_send_command),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Leitura acessível (sem fotografias)",
+                    subtitle = if (accessibilityConnected) {
+                        "AccessibilityService ativo · canTakeScreenshot=false"
+                    } else {
+                        "Ative o serviço de acessibilidade para ler ecrãs de outras apps"
+                    },
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.Outlined.AccessibilityNew,
+                            contentDescription = "Acessibilidade",
+                            tint = if (accessibilityConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { screenPreview = onReadScreenNow() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("read_screen_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Ler estrutura atual")
+                    }
+                    if (!accessibilityConnected) {
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_permissions_shortcut"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Configurar")
+                        }
+                    } else if (!hasRealEngineConfigured) {
+                        OutlinedButton(
+                            onClick = onOpenEngines,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("open_engines_shortcut"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Motores")
+                        }
+                    }
+                }
+                if (screenPreview != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = screenPreview.orEmpty().take(900),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionHeader(
+                title = "Histórico recente",
+                subtitle = "${commandLogs.size} operações registadas localmente",
+                trailing = {
+                    if (commandLogs.isNotEmpty()) {
+                        IconButton(
+                            onClick = onClearHistory,
+                            modifier = Modifier.testTag("clear_history_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Limpar histórico"
+                            )
+                        }
+                    }
+                }
+            )
+        }
+
+        if (commandLogs.isEmpty()) {
+            item {
+                SectionCard {
+                    Text(
+                        text = "Ainda não existem comandos executados. Use o botão \"Falar agora\" ou escreva um pedido acima.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            items(commandLogs, key = { it.id }) { entry ->
+                SectionCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = entry.status,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = when (entry.status) {
+                                "CONCLUIDO" -> MaterialTheme.colorScheme.primary
+                                "CANCELADO" -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.error
+                            }
+                        )
+                        Text(
+                            text = timeFormat.format(Date(entry.timestampMs)),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = entry.commandText,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = entry.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (entry.engineUsed.isNotBlank()) {
+                        Text(
+                            text = "${entry.engineUsed} · ${entry.actionsCount} ação(ões)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

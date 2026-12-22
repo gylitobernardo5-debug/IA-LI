@@ -1,0 +1,6 @@
+{
+  "name": "IA Ii",
+  "description": "Assistente pessoal inteligente em Português de Moçambique com controlo de aplicações Android por voz, leitura acessível sem capturas de ecrã e múltiplos motores de IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

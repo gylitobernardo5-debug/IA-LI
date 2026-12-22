@@ -1,0 +1,71 @@
+package com.example.iaii.execution
+
+enum class AssistantState(val labelPt: String) {
+    OFF("Desativado"),
+    CHECKING("A verificar"),
+    READY("Pronto"),
+    LISTENING("A ouvir"),
+    PLANNING("A planear"),
+    EXECUTING("A executar"),
+    VERIFYING("A verificar resultado"),
+    RECOVERING("A recuperar"),
+    ERROR("Erro")
+}
+
+enum class ActionType(val wireName: String) {
+    OPEN_APP("open_app"),
+    FIND_AND_CLICK("find_and_click"),
+    TYPE_TEXT("type_text"),
+    SWIPE("swipe"),
+    SCROLL("scroll"),
+    LONG_CLICK("long_click"),
+    BACK("back"),
+    HOME("home"),
+    READ_SCREEN("read_screen"),
+    WAIT("wait"),
+    VERIFY_ELEMENT("verify_element");
+
+    companion object {
+        fun fromWireName(value: String): ActionType? {
+            val clean = value.trim().lowercase()
+            return entries.firstOrNull { it.wireName == clean }
+        }
+    }
+}
+
+data class PlannedAction(
+    val action: ActionType,
+    val target: String = "",
+    val text: String = "",
+    val direction: String = "",
+    val timeoutMs: Long = 0L
+)
+
+data class ActionPlan(
+    val reply: String,
+    val needsClarification: Boolean,
+    val clarificationQuestion: String,
+    val actions: List<PlannedAction>,
+    val engineName: String = "",
+    val modelUsed: String = "",
+    val isPlaceholder: Boolean = false,
+    val notice: String? = null
+)
+
+data class PendingConfirmation(
+    val commandText: String,
+    val action: PlannedAction,
+    val riskLabel: String,
+    val reason: String
+)
+
+data class QueuedCommand(
+    val id: Long,
+    val text: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class ChatTurn(
+    val role: String,
+    val text: String
+)

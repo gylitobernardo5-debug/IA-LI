@@ -1,0 +1,268 @@
+package com.example.iaii.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.iaii.AppDestination
+import com.example.iaii.MainViewModel
+
+private data class NavTab(
+    val destination: AppDestination,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+)
+
+private val navTabs = listOf(
+    NavTab(AppDestination.ASSISTANT, R.string.nav_assistant, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq),
+    NavTab(AppDestination.ENGINES, R.string.nav_engines, Icons.Filled.Hub, Icons.Outlined.Hub),
+    NavTab(AppDestination.APPS, R.string.nav_apps, Icons.Filled.Apps, Icons.Outlined.Apps),
+    NavTab(AppDestination.DIAGNOSTICS, R.string.nav_diagnostics, Icons.Filled.MonitorHeart, Icons.Outlined.MonitorHeart),
+    NavTab(AppDestination.SETTINGS, R.string.nav_settings, Icons.Filled.Tune, Icons.Outlined.Tune)
+)
+
+@Composable
+fun IaIiApp(
+    viewModel: MainViewModel,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onToggleOverlayService: (Boolean) -> Unit
+) {
+    val destination by viewModel.currentDestination.collectAsStateWithLifecycle()
+    val assistantUi by viewModel.assistantUi.collectAsStateWithLifecycle()
+    val engines by viewModel.engines.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val apps by viewModel.installedApps.collectAsStateWithLifecycle()
+    val commandLogs by viewModel.commandLogs.collectAsStateWithLifecycle()
+    val errorLogs by viewModel.errorLogs.collectAsStateWithLifecycle()
+    val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val overlayRunning by viewModel.overlayRunning.collectAsStateWithLifecycle()
+    val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
+    val engineFeedback by viewModel.engineFeedback.collectAsStateWithLifecycle()
+    val testingEngineId by viewModel.testingEngineId.collectAsStateWithLifecycle()
+    val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
+    val appResolutionNote by viewModel.appResolutionNote.collectAsStateWithLifecycle()
+
+    val hasRealEngineConfigured = engines.any {
+        it.enabled && it.hasApiKey
+    }
+
+    // Retorno consistente para o ecrã principal sem navegação por animações.
+    if (destination != AppDestination.ASSISTANT) {
+        BackHandler {
+            viewModel.navigateTo(AppDestination.ASSISTANT)
+        }
+    }
+
+    assistantUi.pendingConfirmation?.let { pending ->
+        SafetyConfirmationDialog(
+            pending = pending,
+            onConfirm = viewModel::confirmPendingAction,
+            onDeny = viewModel::denyPendingAction
+        )
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 0.dp
+                    ) {
+                        navTabs.forEach { tab ->
+                            val selected = destination == tab.destination
+                            val label = stringResource(tab.labelRes)
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { viewModel.navigateTo(tab.destination) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = label
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier.testTag("nav_${tab.destination.route}")
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxHeight()
+                    ) {
+                        navTabs.forEach { tab ->
+                            val selected = destination == tab.destination
+                            val label = stringResource(tab.labelRes)
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.navigateTo(tab.destination) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = label
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier.testTag("rail_${tab.destination.route}")
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    val contentModifier = Modifier.widthIn(max = 720.dp)
+                    when (destination) {
+                        AppDestination.ASSISTANT -> AssistantScreen(
+                            uiState = assistantUi,
+                            accessibilityConnected = accessibilityConnected || viewModel.isAccessibilityEnabled(),
+                            hasRealEngineConfigured = hasRealEngineConfigured,
+                            commandLogs = commandLogs,
+                            onStartOrCancelVoice = {
+                                if (!viewModel.isMicrophoneGranted()) {
+                                    onRequestMicPermission()
+                                } else {
+                                    viewModel.startOrCancelVoice()
+                                }
+                            },
+                            onSubmitTextCommand = viewModel::submitTextCommand,
+                            onEmergencyStop = viewModel::emergencyStop,
+                            onReadScreenNow = viewModel::readAccessibleScreenNow,
+                            onClearHistory = viewModel::clearCommandLogs,
+                            onOpenEngines = { viewModel.navigateTo(AppDestination.ENGINES) },
+                            onOpenSettings = { viewModel.navigateTo(AppDestination.SETTINGS) },
+                            modifier = contentModifier
+                        )
+                        AppDestination.ENGINES -> EnginesScreen(
+                            engines = engines,
+                            settings = settings,
+                            testingEngineId = testingEngineId,
+                            feedback = engineFeedback,
+                            onAutoSelectChanged = viewModel::setAutoSelectEngine,
+                            onAutoFallbackChanged = viewModel::setAutoFallback,
+                            onSelectManualEngine = viewModel::selectManualEngine,
+                            onToggleEnabled = viewModel::toggleEngineEnabled,
+                            onSaveApiKey = viewModel::saveEngineApiKey,
+                            onUpdateModel = viewModel::updateEngineModel,
+                            onTestEngine = viewModel::testEngine,
+                            onAddCustomEngine = viewModel::addCustomEngine,
+                            onDeleteCustomEngine = viewModel::deleteCustomEngine,
+                            onDismissFeedback = viewModel::clearEngineFeedback,
+                            modifier = contentModifier
+                        )
+                        AppDestination.APPS -> ApplicationsScreen(
+                            apps = apps,
+                            searchQuery = appSearchQuery,
+                            resolutionNote = appResolutionNote,
+                            onSearchChanged = viewModel::updateAppSearch,
+                            onRefreshIndex = viewModel::refreshAppsIndex,
+                            onLaunchApp = viewModel::launchApp,
+                            modifier = contentModifier
+                        )
+                        AppDestination.DIAGNOSTICS -> DiagnosticsScreen(
+                            checks = diagnostics,
+                            deviceInfo = viewModel.deviceInfo,
+                            errorLogs = errorLogs,
+                            onRefresh = viewModel::refreshDiagnostics,
+                            onClearErrors = viewModel::clearErrorLogs,
+                            modifier = contentModifier
+                        )
+                        AppDestination.SETTINGS -> SettingsScreen(
+                            settings = settings,
+                            accessibilityEnabled = accessibilityConnected || viewModel.isAccessibilityEnabled(),
+                            overlayGranted = viewModel.isOverlayGranted(),
+                            micGranted = viewModel.isMicrophoneGranted(),
+                            notificationGranted = viewModel.isNotificationGranted(),
+                            overlayRunning = overlayRunning,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                            onOpenOverlaySettings = onOpenOverlaySettings,
+                            onRequestMicPermission = onRequestMicPermission,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onOpenBatterySettings = onOpenBatterySettings,
+                            onToggleOverlayService = onToggleOverlayService,
+                            onUpdateFloatingPosition = viewModel::updateFloatingPosition,
+                            onSetTtsEnabled = viewModel::setTtsEnabled,
+                            onSetRequireConfirmation = viewModel::setRequireConfirmation,
+                            onSetMaxNavSteps = viewModel::setMaxNavigationSteps,
+                            onSetLanguageTag = viewModel::setLanguageTag,
+                            modifier = contentModifier
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
