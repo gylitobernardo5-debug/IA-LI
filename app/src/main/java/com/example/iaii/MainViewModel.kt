@@ -14,7 +14,9 @@ import com.example.iaii.diagnostics.DiagnosticItem
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.EngineTestResult
 import com.example.iaii.engines.ModelCatalogItem
+import com.example.iaii.ai.PromptBuilder
 import com.example.iaii.execution.AssistantSnapshotUi
+import com.example.iaii.execution.ChoiceOption
 import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.settings.FloatingOverlayService
 import com.example.iaii.storage.CommandLogEntity
@@ -39,6 +41,7 @@ import kotlinx.coroutines.launch
 
 enum class AppDestination(val route: String) {
     ASSISTANT("assistant"),
+    PROMPT("prompt"),
     ENGINES("engines"),
     APPS("apps"),
     DIAGNOSTICS("diagnostics"),
@@ -120,6 +123,9 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     private val _appResolutionNote = MutableStateFlow<String?>(null)
     val appResolutionNote: StateFlow<String?> = _appResolutionNote.asStateFlow()
 
+    private val _customPromptFeedback = MutableStateFlow<String?>(null)
+    val customPromptFeedback: StateFlow<String?> = _customPromptFeedback.asStateFlow()
+
     private val _diagnosticsTick = MutableStateFlow(0)
 
     val diagnostics: StateFlow<List<DiagnosticItem>> = combine(
@@ -194,12 +200,73 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         container.executionCoordinator.emergencyStop()
     }
 
+    fun interruptSpeaking() {
+        container.executionCoordinator.interruptSpeaking()
+    }
+
+    fun selectPendingChoice(option: ChoiceOption) {
+        container.executionCoordinator.selectPendingChoiceOption(option)
+    }
+
     fun confirmPendingAction() {
         container.executionCoordinator.confirmPendingAction()
     }
 
     fun denyPendingAction() {
         container.executionCoordinator.denyPendingAction()
+    }
+
+    // --- Prompt personalizado ---
+
+    fun saveCustomPrompt(promptText: String, enabled: Boolean = true) {
+        val trimmed = promptText.trim()
+        val effectiveEnabled = enabled && trimmed.isNotEmpty()
+        container.preferencesRepository.update {
+            it.copy(
+                customPrompt = trimmed,
+                customPromptEnabled = effectiveEnabled
+            )
+        }
+        _customPromptFeedback.value = if (effectiveEnabled) {
+            "Prompt personalizado guardado e aplicado às próximas conversas e tarefas."
+        } else if (trimmed.isEmpty()) {
+            "Instruções vazias — prompt personalizado desativado."
+        } else {
+            "Texto guardado (prompt personalizado desativado)."
+        }
+    }
+
+    fun restoreDefaultCustomPrompt() {
+        container.preferencesRepository.update {
+            it.copy(
+                customPrompt = PromptBuilder.DEFAULT_CUSTOM_PROMPT,
+                customPromptEnabled = true
+            )
+        }
+        _customPromptFeedback.value = "Prompt padrão restaurado e ativo."
+    }
+
+    fun clearCustomPrompt() {
+        container.preferencesRepository.update {
+            it.copy(
+                customPrompt = "",
+                customPromptEnabled = false
+            )
+        }
+        _customPromptFeedback.value = "Instruções personalizadas apagadas."
+    }
+
+    fun setCustomPromptEnabled(enabled: Boolean) {
+        val hasText = settings.value.customPrompt.isNotBlank()
+        val next = enabled && hasText
+        container.preferencesRepository.update {
+            it.copy(customPromptEnabled = next)
+        }
+        _customPromptFeedback.value = when {
+            enabled && !hasText -> "Escreve primeiro uma instrução ou usa «Restaurar padrão»."
+            next -> "Prompt personalizado ativado."
+            else -> "Prompt personalizado desativado."
+        }
     }
 
     fun readAccessibleScreenNow(): String {
@@ -451,6 +518,9 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                 it.status == VoiceModelTestStatus.OK && it.supportsAudioTts
             } ?: result.models.firstOrNull { it.supportsAudioTts }
             if (result.fatalError == null) {
+                val workingTtsIds = result.models
+                    .filter { it.status == VoiceModelTestStatus.OK && it.supportsAudioTts }
+                    .map { it.id }
                 container.preferencesRepository.update { current ->
                     val shouldUpdateModel = bestTts != null && (
                         current.voiceEngineProvider != preset.id ||
@@ -463,7 +533,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                         voiceEngineModel = if (shouldUpdateModel && bestTts != null) bestTts.id else current.voiceEngineModel,
                         voiceEngineVoiceId = current.voiceEngineVoiceId.ifBlank {
                             result.voices.firstOrNull()?.id ?: preset.defaultVoiceId
-                        }
+                        },
+                        voiceWorkingModelsCsv = workingTtsIds.joinToString(",")
                     )
                 }
                 if (typedApiKey.isNotBlank()) {

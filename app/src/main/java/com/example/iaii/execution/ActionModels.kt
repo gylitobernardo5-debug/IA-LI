@@ -4,12 +4,17 @@ enum class AssistantState(val labelPt: String) {
     OFF("Desativado"),
     CHECKING("A verificar"),
     READY("Pronto"),
-    LISTENING("A ouvir"),
+    LISTENING("A escutar"),
+    UNDERSTANDING("A compreender"),
+    RESPONDING("A responder"),
     PLANNING("A planear"),
     EXECUTING("A executar"),
-    VERIFYING("A verificar resultado"),
+    AWAITING_CHOICE("A aguardar escolha"),
+    AWAITING_AUTHORIZATION("A aguardar autorização"),
+    VERIFYING("A verificar"),
     RECOVERING("A recuperar"),
-    ERROR("Erro")
+    COMPLETED("Concluída"),
+    ERROR("Falhou")
 }
 
 enum class ActionType(val wireName: String) {
@@ -64,6 +69,23 @@ data class PendingConfirmation(
     val action: PlannedAction,
     val riskLabel: String,
     val reason: String
+)
+
+data class ChoiceOption(
+    val index: Int,
+    val label: String,
+    val boundsLeft: Int,
+    val boundsTop: Int,
+    val boundsRight: Int,
+    val boundsBottom: Int
+)
+
+data class PendingChoice(
+    val contextLabel: String,
+    val appName: String,
+    val query: String,
+    val options: List<ChoiceOption>,
+    val installAfterOpen: Boolean = false
 )
 
 data class QueuedCommand(

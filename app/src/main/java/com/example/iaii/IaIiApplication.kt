@@ -74,6 +74,7 @@ class AppContainer(context: Context) {
         // Evita eco do próprio assistente: pausa a escuta contínua durante a fala TTS,
         // regista o texto falado para filtrar auto-reconhecimento e retoma ao concluir.
         speechOutputManager.onSpeakingChanged = { speaking, utteranceText ->
+            executionCoordinator.setSpeakingState(speaking)
             if (speaking) {
                 if (utteranceText.isNotBlank()) {
                     voiceRecognizerManager.recordSpokenReply(utteranceText)

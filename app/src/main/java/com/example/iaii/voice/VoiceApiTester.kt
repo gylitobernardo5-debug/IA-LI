@@ -33,6 +33,8 @@ data class VoiceModelInfo(
     val supportsText: Boolean,
     val supportsAudioTts: Boolean,
     val supportsAudioInput: Boolean = false,
+    val supportsVision: Boolean = false,
+    val supportsRealtime: Boolean = false,
     val status: VoiceModelTestStatus = VoiceModelTestStatus.UNTESTED,
     val latencyMs: Long = 0L,
     val errorMessage: String = ""
@@ -459,31 +461,46 @@ object VoiceApiTester {
                     }
                 }
                 val canGenerate = methodList.any { it.equals("generateContent", ignoreCase = true) }
+                val canBidi = methodList.any { it.equals("bidiGenerateContent", ignoreCase = true) }
                 val lower = id.lowercase()
                 val isExcluded = lower.contains("embedding") ||
                     lower.contains("aqa") ||
                     lower.contains("imagen") ||
                     lower.contains("veo") ||
                     lower.contains("robotics")
-                val supportsAudioTts = canGenerate && !isExcluded && (
+                val supportsRealtime = (canBidi || canGenerate) && !isExcluded && (
+                    lower.contains("live") ||
+                        lower.contains("native-audio") ||
+                        lower.contains("realtime")
+                    )
+                val supportsAudioTts = (canGenerate || supportsRealtime) && !isExcluded && (
                     lower.contains("tts") ||
                         lower.contains("native-audio")
                     )
-                val supportsAudioInput = canGenerate && !isExcluded && (
+                val supportsAudioInput = (canGenerate || supportsRealtime) && !isExcluded && (
                     lower.contains("gemini-2") ||
                         lower.contains("gemini-1.5") ||
-                        lower.contains("audio")
+                        lower.contains("audio") ||
+                        supportsRealtime
+                    )
+                val supportsVision = canGenerate && !isExcluded && !lower.contains("-tts") && (
+                    lower.contains("gemini-1.5") ||
+                        lower.contains("gemini-2") ||
+                        lower.contains("gemini-3") ||
+                        lower.contains("vision")
                     )
                 val supportsText = canGenerate && !isExcluded && !lower.contains("-tts")
 
-                if (supportsText || supportsAudioTts) {
+                if (supportsText || supportsAudioTts || supportsRealtime) {
                     add(
                         VoiceModelInfo(
                             id = id,
                             displayName = displayName,
                             supportsText = supportsText,
                             supportsAudioTts = supportsAudioTts,
-                            supportsAudioInput = supportsAudioInput
+                            supportsAudioInput = supportsAudioInput,
+                            supportsVision = supportsVision,
+                            supportsRealtime = supportsRealtime
                         )
                     )
                 }
@@ -505,15 +522,24 @@ object VoiceApiTester {
                     val lower = id.lowercase()
                     val isTts = lower.contains("tts") || lower.contains("speech") || lower.contains("playai")
                     val isStt = lower.contains("whisper") || lower.contains("transcribe")
+                    val isRealtime = lower.contains("realtime") || lower.contains("live")
+                    val isVision = !isTts && !isStt && (
+                        lower.contains("gpt-4o") ||
+                            lower.contains("gpt-4.1") ||
+                            lower.contains("vision") ||
+                            lower.contains("omni")
+                        )
                     val isText = !isTts && !isStt && !lower.contains("embedding") && !lower.contains("dall-e")
-                    if (isTts || isStt || isText) {
+                    if (isTts || isStt || isText || isRealtime) {
                         add(
                             VoiceModelInfo(
                                 id = id,
                                 displayName = id,
                                 supportsText = isText,
-                                supportsAudioTts = isTts,
-                                supportsAudioInput = isStt
+                                supportsAudioTts = isTts || isRealtime,
+                                supportsAudioInput = isStt || isRealtime,
+                                supportsVision = isVision,
+                                supportsRealtime = isRealtime
                             )
                         )
                     }

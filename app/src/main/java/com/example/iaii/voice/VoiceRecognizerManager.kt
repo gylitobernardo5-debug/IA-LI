@@ -165,7 +165,7 @@ class VoiceRecognizerManager(
         commandInProgress = false
         if (continuousSessionWanted && !pausedForTts && !sessionActive) {
             mainHandler.removeCallbacks(continuousResumeRunnable)
-            mainHandler.postDelayed(continuousResumeRunnable, 450L)
+            mainHandler.postDelayed(continuousResumeRunnable, 320L)
         }
     }
 
@@ -392,9 +392,9 @@ class VoiceRecognizerManager(
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                (activeSilenceTimeoutMs * 0.75f).toLong().coerceAtLeast(900L)
+                (activeSilenceTimeoutMs * 0.8f).toLong().coerceAtLeast(1000L)
             )
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
         }
         try {
             sr.startListening(intent)

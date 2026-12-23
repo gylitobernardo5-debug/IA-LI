@@ -183,7 +183,7 @@ fun VoiceEngineSection(
                     .testTag("voice_engine_test_all_button"),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text(if (isTesting) "A testar modelos..." else "Testar todos e actualizar modelos")
+                Text(if (isTesting) "A testar modelos..." else "Testar e actualizar todos os modelos")
             }
         }
 
@@ -216,9 +216,11 @@ fun VoiceEngineSection(
             ) {
                 discoveredModels.take(18).forEach { modelInfo ->
                     val capabilities = buildList {
-                        if (modelInfo.supportsAudioTts) add("Voz/TTS")
                         if (modelInfo.supportsText) add("Texto")
-                        if (modelInfo.supportsAudioInput && !modelInfo.supportsAudioTts) add("Áudio")
+                        if (modelInfo.supportsVision) add("Visão")
+                        if (modelInfo.supportsAudioTts) add("Voz/TTS")
+                        if (modelInfo.supportsRealtime) add("Tempo Real")
+                        if (modelInfo.supportsAudioInput && !modelInfo.supportsAudioTts && !modelInfo.supportsRealtime) add("Áudio")
                     }.joinToString("+")
                     val statusTag = when (modelInfo.status) {
                         VoiceModelTestStatus.OK -> " ✓"

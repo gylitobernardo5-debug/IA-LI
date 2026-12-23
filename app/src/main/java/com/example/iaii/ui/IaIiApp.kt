@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.MonitorHeart
@@ -53,6 +55,7 @@ private data class NavTab(
 
 private val navTabs = listOf(
     NavTab(AppDestination.ASSISTANT, R.string.nav_assistant, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq),
+    NavTab(AppDestination.PROMPT, R.string.nav_prompt, Icons.Filled.EditNote, Icons.Outlined.EditNote),
     NavTab(AppDestination.ENGINES, R.string.nav_engines, Icons.Filled.Hub, Icons.Outlined.Hub),
     NavTab(AppDestination.APPS, R.string.nav_apps, Icons.Filled.Apps, Icons.Outlined.Apps),
     NavTab(AppDestination.DIAGNOSTICS, R.string.nav_diagnostics, Icons.Filled.MonitorHeart, Icons.Outlined.MonitorHeart),
@@ -92,6 +95,7 @@ fun IaIiApp(
     val voiceEngineFeedback by viewModel.voiceEngineFeedback.collectAsStateWithLifecycle()
     val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
     val appResolutionNote by viewModel.appResolutionNote.collectAsStateWithLifecycle()
+    val customPromptFeedback by viewModel.customPromptFeedback.collectAsStateWithLifecycle()
 
     val hasRealEngineConfigured = engines.any { it.enabled && it.hasApiKey }
 
@@ -214,6 +218,17 @@ fun IaIiApp(
                             onClearHistory = viewModel::clearCommandLogs,
                             onOpenEngines = { viewModel.navigateTo(AppDestination.ENGINES) },
                             onOpenSettings = { viewModel.navigateTo(AppDestination.SETTINGS) },
+                            onInterruptSpeech = viewModel::interruptSpeaking,
+                            onSelectChoiceOption = viewModel::selectPendingChoice,
+                            modifier = contentModifier
+                        )
+                        AppDestination.PROMPT -> CustomPromptScreen(
+                            settings = settings,
+                            feedback = customPromptFeedback,
+                            onSaveAndApply = viewModel::saveCustomPrompt,
+                            onRestoreDefault = viewModel::restoreDefaultCustomPrompt,
+                            onClearPrompt = viewModel::clearCustomPrompt,
+                            onToggleEnabled = viewModel::setCustomPromptEnabled,
                             modifier = contentModifier
                         )
                         AppDestination.ENGINES -> EnginesScreen(

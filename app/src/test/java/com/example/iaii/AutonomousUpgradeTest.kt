@@ -9,9 +9,11 @@ import androidx.compose.ui.test.performScrollToNode
 import com.example.iaii.accessibility.ScreenBounds
 import com.example.iaii.accessibility.ScreenElement
 import com.example.iaii.accessibility.ScreenSnapshot
+import com.example.iaii.ai.PromptBuilder
 import com.example.iaii.execution.ActionType
 import com.example.iaii.execution.ActionValidationResult
 import com.example.iaii.execution.ActionValidator
+import com.example.iaii.execution.ChoiceOption
 import com.example.iaii.execution.PlannedAction
 import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.ResolvedIntent
@@ -19,6 +21,7 @@ import com.example.iaii.navigation.ScreenPhase
 import com.example.iaii.navigation.ScreenStateAnalyzer
 import com.example.iaii.navigation.SmartWorkflows
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.ui.CustomPromptScreen
 import com.example.iaii.ui.SettingsScreen
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceProviderPreset
@@ -337,5 +340,129 @@ class AutonomousUpgradeTest {
         composeTestRule.onNodeWithTag("voice_provider_gemini").assertIsDisplayed()
         composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("voice_engine_test_all_button"))
         composeTestRule.onNodeWithTag("voice_engine_test_all_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun `effectiveSystemPrompt appends custom instructions only when enabled and keeps safety rules`() {
+        val base = PromptBuilder.effectiveSystemPrompt("", customPromptEnabled = false)
+        assertFalse(base.contains("INSTRUÇÕES PERSONALIZADAS"))
+
+        val disabledWithText = PromptBuilder.effectiveSystemPrompt("Fala como pirata.", customPromptEnabled = false)
+        assertFalse(disabledWithText.contains("Fala como pirata."))
+
+        val enabled = PromptBuilder.effectiveSystemPrompt(
+            "Responde sempre com clareza em português natural.",
+            customPromptEnabled = true
+        )
+        assertTrue(enabled.contains("Responde sempre com clareza em português natural."))
+        assertTrue(enabled.contains(base.take(40)))
+    }
+
+    @Test
+    fun `intent understanding handles phonetics, small talk, open app, and numbered voice choices`() {
+        val phoneticPs = IntentUnderstanding.understand("Abre a Plasytory e baixa Mini Militia")
+        assertTrue("Got $phoneticPs", phoneticPs is ResolvedIntent.PlayStoreInstall)
+        assertEquals("Mini Militia", (phoneticPs as ResolvedIntent.PlayStoreInstall).appName)
+
+        val smallTalk = IntentUnderstanding.understand("Olá, como estás?")
+        assertTrue("Got $smallTalk", smallTalk is ResolvedIntent.SmallTalkOrQuestion)
+
+        val openGemini = IntentUnderstanding.understand("Entra no Gemini")
+        assertTrue("Got $openGemini", openGemini is ResolvedIntent.OpenApp)
+        assertEquals("Gemini", (openGemini as ResolvedIntent.OpenApp).appName)
+
+        val options = listOf(
+            ChoiceOption(index = 1, label = "Mini Militia Classic", boundsLeft = 0, boundsTop = 340, boundsRight = 1080, boundsBottom = 460),
+            ChoiceOption(index = 2, label = "Mini Militia - Doodle Army 2", boundsLeft = 0, boundsTop = 480, boundsRight = 1080, boundsBottom = 600)
+        )
+        val chosen = IntentUnderstanding.resolveChoiceSelection("O clássico, número um", options)
+        assertNotNull(chosen)
+        assertEquals(1, chosen?.index)
+        assertEquals("Mini Militia Classic", chosen?.label)
+    }
+
+    @Test
+    fun `findTopPlayStoreMatches returns multiple real distinct results and skips ads`() {
+        val snap = snapshot(
+            pkg = "com.android.vending",
+            elements = listOf(
+                element(1, text = "Patrocinado · Mini Militia Ad", top = 200, bottom = 320),
+                element(2, text = "Mini Militia Classic", top = 340, bottom = 460),
+                element(3, text = "Mini Militia - Doodle Army 2", top = 480, bottom = 600),
+                element(4, text = "Mini Militia Classic", top = 620, bottom = 740)
+            )
+        )
+        val matches = SmartWorkflows.findTopPlayStoreMatches(snap, "Mini Militia", maxCount = 4)
+        assertEquals(2, matches.size)
+        assertEquals("Mini Militia Classic", matches[0].text)
+        assertEquals("Mini Militia - Doodle Army 2", matches[1].text)
+    }
+
+    @Test
+    fun `parseGeminiModelsPage distinguishes text, vision, voice tts, and realtime capabilities`() {
+        val json = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "displayName": "Gemini 2.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "displayName": "Gemini 2.5 Flash TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-native-audio-dialog",
+                  "displayName": "Gemini Live Native Audio",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+        val (models, _) = VoiceApiTester.parseGeminiModelsPage(json)
+        val flash = models.first { it.id == "gemini-2.5-flash" }
+        assertTrue(flash.supportsText)
+        assertTrue(flash.supportsVision)
+        assertFalse(flash.supportsRealtime)
+        assertFalse(flash.supportsAudioTts)
+
+        val tts = models.first { it.id == "gemini-2.5-flash-preview-tts" }
+        assertTrue(tts.supportsAudioTts)
+        assertFalse(tts.supportsText)
+        assertFalse(tts.supportsVision)
+
+        val live = models.first { it.id == "gemini-2.5-flash-native-audio-dialog" }
+        assertTrue(live.supportsRealtime)
+        assertTrue(live.supportsAudioTts)
+    }
+
+    @Test
+    fun `custom prompt screen renders status, input, save, reset, and clear controls`() {
+        composeTestRule.setContent {
+            IaIiTheme {
+                CustomPromptScreen(
+                    settings = UserSettings(
+                        customPrompt = "Fala com clareza em português.",
+                        customPromptEnabled = true
+                    ),
+                    feedback = null,
+                    onSaveAndApply = { _, _ -> },
+                    onRestoreDefault = {},
+                    onClearPrompt = {},
+                    onToggleEnabled = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("custom_prompt_status_text").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("custom_prompt_input").assertIsDisplayed()
+        composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("custom_prompt_save_button"))
+        composeTestRule.onNodeWithTag("custom_prompt_save_button").assertIsDisplayed()
+        composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("custom_prompt_reset_button"))
+        composeTestRule.onNodeWithTag("custom_prompt_reset_button").assertIsDisplayed()
+        composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("custom_prompt_clear_button"))
+        composeTestRule.onNodeWithTag("custom_prompt_clear_button").assertIsDisplayed()
     }
 }

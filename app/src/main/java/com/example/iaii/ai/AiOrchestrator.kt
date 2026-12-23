@@ -116,6 +116,11 @@ class AiOrchestrator(
         val attempts = mutableListOf<String>()
         var lastError = "Falha desconhecida ao contactar motores de IA."
 
+        val systemPrompt = PromptBuilder.effectiveSystemPrompt(
+            customPrompt = settings.customPrompt,
+            customPromptEnabled = settings.customPromptEnabled
+        )
+
         for ((index, candidate) in candidates.withIndex()) {
             val config = candidate.config.copy(selectedModel = candidate.modelId)
             val provider = engineRegistry.providerFor(config.type)
@@ -126,7 +131,7 @@ class AiOrchestrator(
                 continue
             }
 
-            when (val result = provider.complete(config, apiKey, PromptBuilder.SYSTEM_PROMPT, userPrompt)) {
+            when (val result = provider.complete(config, apiKey, systemPrompt, userPrompt)) {
                 is EngineCompletionResult.Success -> {
                     when (val parsed = ActionPlanParser.parse(result.rawText)) {
                         is PlanParseResult.Valid -> {

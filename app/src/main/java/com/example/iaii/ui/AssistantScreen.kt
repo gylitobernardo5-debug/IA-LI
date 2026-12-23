@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Button
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.iaii.execution.AssistantSnapshotUi
 import com.example.iaii.execution.AssistantState
+import com.example.iaii.execution.ChoiceOption
 import com.example.iaii.storage.CommandLogEntity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,6 +72,8 @@ fun AssistantScreen(
     onClearHistory: () -> Unit,
     onOpenEngines: () -> Unit,
     onOpenSettings: () -> Unit,
+    onInterruptSpeech: () -> Unit = {},
+    onSelectChoiceOption: (ChoiceOption) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var typedCommand by remember { mutableStateOf("") }
@@ -79,6 +83,8 @@ fun AssistantScreen(
     val isListening = uiState.state == AssistantState.LISTENING
     val isBusy = uiState.state in setOf(
         AssistantState.LISTENING,
+        AssistantState.UNDERSTANDING,
+        AssistantState.RESPONDING,
         AssistantState.PLANNING,
         AssistantState.EXECUTING,
         AssistantState.VERIFYING,
@@ -264,6 +270,28 @@ fun AssistantScreen(
                     }
                 }
 
+                if (uiState.isSpeaking) {
+                    OutlinedButton(
+                        onClick = onInterruptSpeech,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("interrupt_speech_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.secondary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VolumeOff,
+                            contentDescription = "Interromper fala da IA",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Interromper fala")
+                    }
+                }
+
                 if (isListening) {
                     Button(
                         onClick = onFinishVoiceManually,
@@ -327,6 +355,35 @@ fun AssistantScreen(
                         onCheckedChange = onAutonomousModeChanged,
                         modifier = Modifier.testTag("assistant_autonomous_switch")
                     )
+                }
+            }
+        }
+
+        uiState.pendingChoice?.let { choice ->
+            item {
+                SectionCard {
+                    SectionHeader(
+                        title = "Escolhe uma opção",
+                        subtitle = choice.contextLabel
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        choice.options.forEach { opt ->
+                            OutlinedButton(
+                                onClick = { onSelectChoiceOption(opt) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("choice_option_${opt.index}"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = "${opt.index}. ${opt.label}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

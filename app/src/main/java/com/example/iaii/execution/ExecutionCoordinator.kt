@@ -39,8 +39,10 @@ data class AssistantSnapshotUi(
     val activeEngineLabel: String = "",
     val activeNotice: String? = null,
     val pendingConfirmation: PendingConfirmation? = null,
+    val pendingChoice: PendingChoice? = null,
     val queuedCount: Int = 0,
-    val isContinuousLoopActive: Boolean = false
+    val isContinuousLoopActive: Boolean = false,
+    val isSpeaking: Boolean = false
 )
 
 /**
@@ -82,10 +84,15 @@ class ExecutionCoordinator(
         val clean = commandText.trim()
         if (clean.isEmpty()) return
 
-        // Intercepção prioritária: paragem imediata ou desligar microfone contínuo.
-        when (IntentUnderstanding.understand(clean)) {
+        // Intercepção prioritária: paragem imediata, interromper fala ou desligar microfone contínuo.
+        val intent = IntentUnderstanding.understand(clean)
+        when (intent) {
             ResolvedIntent.EmergencyStop -> {
                 emergencyStop("Comando de paragem recebido: execução interrompida.")
+                return
+            }
+            ResolvedIntent.InterruptSpeech -> {
+                interruptSpeaking("Fala interrompida. Estou a escutar.")
                 return
             }
             ResolvedIntent.StopListening -> {
@@ -93,12 +100,25 @@ class ExecutionCoordinator(
                 commandQueue.setState(AssistantState.READY)
                 _uiState.value = _uiState.value.copy(
                     state = AssistantState.READY,
+                    pendingChoice = null,
                     statusMessage = "Escuta contínua desligada.",
                     lastReply = "Microfone desligado."
                 )
                 return
             }
             else -> Unit
+        }
+
+        // Se a IA estiver a aguardar uma escolha numerada por voz (ex.: "O clássico, número um")
+        val waitingChoice = _uiState.value.pendingChoice
+        if (waitingChoice != null) {
+            val picked = IntentUnderstanding.resolveChoiceSelection(clean, waitingChoice.options)
+            if (picked != null) {
+                selectPendingChoiceOption(picked)
+                return
+            }
+            // Se não for uma escolha da lista e for conversa/novo comando, limpa a lista pendente.
+            _uiState.value = _uiState.value.copy(pendingChoice = null)
         }
 
         when (val enq = commandQueue.enqueue(clean)) {
@@ -192,6 +212,52 @@ class ExecutionCoordinator(
         onCommandLifecycleFinished?.invoke()
     }
 
+    fun interruptSpeaking(statusMsg: String = "Fala interrompida. Podes falar.") {
+        speechOutputManager?.stop()
+        _uiState.value = _uiState.value.copy(
+            isSpeaking = false,
+            statusMessage = statusMsg
+        )
+        onCommandLifecycleFinished?.invoke()
+    }
+
+    fun setSpeakingState(active: Boolean) {
+        _uiState.value = _uiState.value.copy(isSpeaking = active)
+    }
+
+    fun selectPendingChoiceOption(option: ChoiceOption) {
+        val pending = _uiState.value.pendingChoice ?: return
+        _uiState.value = _uiState.value.copy(pendingChoice = null)
+        executionJob?.cancel()
+        executionJob = scope.launch {
+            try {
+                onCommandLifecycleStarted?.invoke()
+                commandQueue.setState(AssistantState.EXECUTING)
+                updateStatus("A selecionar número ${option.index}: ${option.label}...")
+                val outcome = smartWorkflows.selectAndInstallPlayStoreOption(
+                    option = option,
+                    appQuery = pending.query,
+                    onStatus = { updateStatus(it) },
+                    onNarrate = { line ->
+                        _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(line)
+                        }
+                    }
+                )
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
+                finishCommand(if (outcome.success) "CONCLUIDO" else "ERRO", outcome.message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFailure(e.localizedMessage ?: "Falha ao selecionar opção.")
+            }
+        }
+    }
+
     fun emergencyStop(customMessage: String = "Paragem de emergência executada. Fila limpa.") {
         executionJob?.cancel()
         executionJob = null
@@ -204,8 +270,10 @@ class ExecutionCoordinator(
             statusMessage = customMessage,
             lastReply = customMessage,
             pendingConfirmation = null,
+            pendingChoice = null,
             queuedCount = 0,
-            isContinuousLoopActive = false
+            isContinuousLoopActive = false,
+            isSpeaking = false
         )
     }
 
@@ -271,10 +339,46 @@ class ExecutionCoordinator(
 
         executionJob = scope.launch {
             try {
-                // 1) COMPREENSÃO NATURAL DIRETA: workflows multi-passo completos (não dependem só do LLM).
+                // 1) COMPREENSÃO NATURAL DIRETA: conversa normal, escolhas, ambiguidades e workflows multi-passo.
+                commandQueue.setState(AssistantState.UNDERSTANDING)
                 val directIntent = IntentUnderstanding.understand(next.text)
                 if (directIntent !is ResolvedIntent.ContinuousVideo) {
                     onCommandLifecycleStarted?.invoke()
+                }
+                when (directIntent) {
+                    is ResolvedIntent.SmallTalkOrQuestion -> {
+                        commandQueue.setState(AssistantState.RESPONDING)
+                        recordHistory("user", next.text)
+                        recordHistory("assistant", directIntent.quickLocalReply)
+                        _uiState.value = _uiState.value.copy(
+                            state = AssistantState.RESPONDING,
+                            lastReply = directIntent.quickLocalReply,
+                            statusMessage = directIntent.quickLocalReply,
+                            activeEngineLabel = "Conversa Natural"
+                        )
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(directIntent.quickLocalReply)
+                        }
+                        finishCommand("CONCLUIDO", directIntent.quickLocalReply)
+                        return@launch
+                    }
+                    is ResolvedIntent.AmbiguousApp -> {
+                        val question = "Queres dizer ${directIntent.suggestion} ou outra aplicação?"
+                        commandQueue.setState(AssistantState.AWAITING_CHOICE)
+                        recordHistory("assistant", question)
+                        _uiState.value = _uiState.value.copy(
+                            state = AssistantState.AWAITING_CHOICE,
+                            lastReply = question,
+                            statusMessage = question
+                        )
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(question)
+                        }
+                        commandQueue.completeActive()
+                        onCommandLifecycleFinished?.invoke()
+                        return@launch
+                    }
+                    else -> Unit
                 }
                 val directPlan = IntentUnderstanding.toActionPlan(directIntent)
                 if (directPlan != null) {
@@ -405,10 +509,10 @@ class ExecutionCoordinator(
                     return
                 }
                 is ActionValidationResult.NeedsConfirmation -> {
-                    commandQueue.setState(AssistantState.VERIFYING)
+                    commandQueue.setState(AssistantState.AWAITING_AUTHORIZATION)
                     _uiState.value = _uiState.value.copy(
-                        state = AssistantState.VERIFYING,
-                        statusMessage = "Confirmação necessária: ${validation.category.labelPt}",
+                        state = AssistantState.AWAITING_AUTHORIZATION,
+                        statusMessage = "A aguardar autorização: ${validation.category.labelPt}",
                         pendingConfirmation = PendingConfirmation(
                             commandText = currentCommandText,
                             action = action,
@@ -416,6 +520,9 @@ class ExecutionCoordinator(
                             reason = validation.reason
                         )
                     )
+                    if (preferencesRepository.settings.value.ttsEnabled) {
+                        speechOutputManager?.speak("Preciso da tua autorização para ${validation.category.labelPt}.")
+                    }
                     return
                 }
                 is ActionValidationResult.Approved -> {
@@ -534,10 +641,36 @@ class ExecutionCoordinator(
                 else "Elemento \"${action.target}\" não visível neste momento."
             }
             ActionType.PLAYSTORE_INSTALL -> {
-                val outcome = smartWorkflows.runPlayStoreInstall(action.target) { updateStatus(it) }
+                val outcome = smartWorkflows.runPlayStoreInstall(
+                    appName = action.target,
+                    onStatus = { updateStatus(it) },
+                    onNarrate = { line ->
+                        _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(line)
+                        }
+                    }
+                )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
                     speechOutputManager?.speak(outcome.message)
+                }
+                if (outcome.awaitingChoice.isNotEmpty()) {
+                    remainingActions.clear()
+                    currentGoalCompleted = true
+                    val choice = PendingChoice(
+                        contextLabel = "Play Store",
+                        appName = "Play Store",
+                        query = action.target,
+                        options = outcome.awaitingChoice,
+                        installAfterOpen = true
+                    )
+                    commandQueue.setState(AssistantState.AWAITING_CHOICE)
+                    _uiState.value = _uiState.value.copy(
+                        state = AssistantState.AWAITING_CHOICE,
+                        pendingChoice = choice,
+                        statusMessage = outcome.message
+                    )
                 }
                 outcome.message
             }

@@ -90,4 +90,24 @@ Regras obrigatórias:
         sb.appendLine("OBJETIVO_DO_UTILIZADOR: $command")
         return sb.toString().trim()
     }
+
+    const val DEFAULT_CUSTOM_PROMPT =
+        "Responde sempre com clareza, em português, de forma natural e directa. Conversa comigo enquanto executas tarefas. Explica o que estás a fazer e confirma quando terminares."
+
+    /**
+     * Combina o prompt base de segurança/execução com as instruções personalizadas do utilizador.
+     * As regras de segurança, permissões do Android e confirmação de ações críticas têm sempre prioridade.
+     */
+    fun effectiveSystemPrompt(customPrompt: String, customPromptEnabled: Boolean): String {
+        val cleanCustom = customPrompt.trim()
+        if (!customPromptEnabled || cleanCustom.isEmpty()) {
+            return SYSTEM_PROMPT.trim()
+        }
+        return buildString {
+            appendLine(SYSTEM_PROMPT.trim())
+            appendLine()
+            appendLine("INSTRUCOES_PERSONALIZADAS_DO_UTILIZADOR (adapta tom, estilo e explicação sem violar permissões do Android nem limites de segurança):")
+            appendLine(cleanCustom)
+        }.trim()
+    }
 }

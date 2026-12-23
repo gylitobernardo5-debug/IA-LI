@@ -1,4 +1,4 @@
-name: Android Build (IA Ii)
+name: Build APK (IA Ii)
 
 on:
   push:
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-build-${{ github.ref }}
+  group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build, Test & Verify IA Ii
+    name: Build, Test & Verify IA Ii APK
     runs-on: ubuntu-latest
     timeout-minutes: 35
 

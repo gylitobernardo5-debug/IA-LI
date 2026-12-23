@@ -350,7 +350,8 @@ class FloatingOverlayService : Service() {
             } else if (current == AssistantState.PLANNING ||
                 current == AssistantState.EXECUTING ||
                 current == AssistantState.VERIFYING ||
-                current == AssistantState.RECOVERING
+                current == AssistantState.RECOVERING ||
+                current == AssistantState.UNDERSTANDING
             ) {
                 app.container.voiceRecognizerManager.stop()
                 app.container.executionCoordinator.cancelCurrent()
@@ -406,12 +407,17 @@ class FloatingOverlayService : Service() {
                     AssistantState.OFF -> Triple("Desativado", "#9FB0A5", "Ativar")
                     AssistantState.CHECKING -> Triple("A verificar", "#39D9A9", "Cancelar")
                     AssistantState.READY -> Triple("Pronto", "#00E676", "Falar")
-                    AssistantState.LISTENING -> Triple("A ouvir", "#00E676", "Concluir")
+                    AssistantState.LISTENING -> Triple("A escutar", "#00E676", "Concluir")
+                    AssistantState.UNDERSTANDING -> Triple("A compreender", "#39D9A9", "Cancelar")
+                    AssistantState.RESPONDING -> Triple("A responder", "#00E676", "Parar fala")
                     AssistantState.PLANNING -> Triple("A planear", "#F2B63D", "Cancelar")
                     AssistantState.EXECUTING -> Triple("A executar", "#F2B63D", "Cancelar")
+                    AssistantState.AWAITING_CHOICE -> Triple("Escolher", "#F2B63D", "Falar")
+                    AssistantState.AWAITING_AUTHORIZATION -> Triple("Autorizar", "#F2B63D", "Falar")
                     AssistantState.VERIFYING -> Triple("A verificar", "#39D9A9", "Cancelar")
                     AssistantState.RECOVERING -> Triple("A recuperar", "#F2B63D", "Cancelar")
-                    AssistantState.ERROR -> Triple("Erro", "#FF5A5F", "Falar")
+                    AssistantState.COMPLETED -> Triple("Concluída", "#00E676", "Falar")
+                    AssistantState.ERROR -> Triple("Falhou", "#FF5A5F", "Falar")
                 }
                 statusBadge?.text = "IA Ii · $label"
                 statusBadge?.setTextColor(Color.parseColor(colorHex))

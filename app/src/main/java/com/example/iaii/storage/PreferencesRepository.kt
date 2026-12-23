@@ -26,7 +26,10 @@ data class UserSettings(
     val voiceEngineBaseUrl: String = "",
     val voiceEngineModel: String = "",
     val voiceEngineVoiceId: String = "",
-    val voiceEngineEnabled: Boolean = false
+    val voiceEngineEnabled: Boolean = false,
+    val voiceWorkingModelsCsv: String = "",
+    val customPrompt: String = "",
+    val customPromptEnabled: Boolean = false
 )
 
 class PreferencesRepository(context: Context) {
@@ -59,7 +62,10 @@ class PreferencesRepository(context: Context) {
             voiceEngineBaseUrl = prefs.getString(KEY_VOICE_BASE_URL, "") ?: "",
             voiceEngineModel = prefs.getString(KEY_VOICE_MODEL, "") ?: "",
             voiceEngineVoiceId = prefs.getString(KEY_VOICE_ID, "") ?: "",
-            voiceEngineEnabled = prefs.getBoolean(KEY_VOICE_ENGINE_ENABLED, false)
+            voiceEngineEnabled = prefs.getBoolean(KEY_VOICE_ENGINE_ENABLED, false),
+            voiceWorkingModelsCsv = prefs.getString(KEY_VOICE_WORKING_MODELS, "") ?: "",
+            customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "") ?: "",
+            customPromptEnabled = prefs.getBoolean(KEY_CUSTOM_PROMPT_ENABLED, false)
         )
     }
 
@@ -85,6 +91,9 @@ class PreferencesRepository(context: Context) {
             .putString(KEY_VOICE_MODEL, updated.voiceEngineModel)
             .putString(KEY_VOICE_ID, updated.voiceEngineVoiceId)
             .putBoolean(KEY_VOICE_ENGINE_ENABLED, updated.voiceEngineEnabled)
+            .putString(KEY_VOICE_WORKING_MODELS, updated.voiceWorkingModelsCsv)
+            .putString(KEY_CUSTOM_PROMPT, updated.customPrompt)
+            .putBoolean(KEY_CUSTOM_PROMPT_ENABLED, updated.customPromptEnabled)
             .apply()
         _settings.value = updated
     }
@@ -118,5 +127,8 @@ class PreferencesRepository(context: Context) {
         private const val KEY_VOICE_MODEL = "voice_model"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_VOICE_ENGINE_ENABLED = "voice_engine_enabled"
+        private const val KEY_VOICE_WORKING_MODELS = "voice_working_models"
+        private const val KEY_CUSTOM_PROMPT = "custom_prompt"
+        private const val KEY_CUSTOM_PROMPT_ENABLED = "custom_prompt_enabled"
     }
 }

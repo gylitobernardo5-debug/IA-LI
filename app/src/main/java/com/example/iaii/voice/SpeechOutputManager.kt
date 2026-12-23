@@ -11,6 +11,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,11 +43,19 @@ class SpeechOutputManager(
     private var currentAudioFile: File? = null
     private var speakJob: Job? = null
 
+    private val _isSpeaking = MutableStateFlow(false)
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
     @Volatile
     var onSpeakingChanged: ((Boolean, String) -> Unit)? = null
 
     @Volatile
     var onSpeechError: ((String) -> Unit)? = null
+
+    private fun notifySpeaking(active: Boolean, text: String) {
+        _isSpeaking.value = active
+        onSpeakingChanged?.invoke(active, text)
+    }
 
     private fun ensureNativeTtsInitialized(onReady: (() -> Unit)? = null) {
         if (ready && tts != null) {
@@ -75,20 +86,20 @@ class SpeechOutputManager(
                 }
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(true, pendingNativeUtterance.orEmpty())
+                        notifySpeaking(true, pendingNativeUtterance.orEmpty())
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(false, "")
+                        notifySpeaking(false, "")
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(false, "")
+                        notifySpeaking(false, "")
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        onSpeakingChanged?.invoke(false, "")
+                        notifySpeaking(false, "")
                     }
                 })
                 if (ready) {
@@ -100,10 +111,10 @@ class SpeechOutputManager(
                         onReady?.invoke()
                     }
                 } else {
-                    onSpeakingChanged?.invoke(false, "")
+                    notifySpeaking(false, "")
                 }
             } else {
-                onSpeakingChanged?.invoke(false, "")
+                notifySpeaking(false, "")
             }
         }
     }
@@ -129,35 +140,56 @@ class SpeechOutputManager(
                 if (apiKey.isBlank()) {
                     val err = "Voz externa (${preset.displayName}) sem API Key configurada. Adicione a chave nas Definições."
                     onSpeechError?.invoke(err)
-                    onSpeakingChanged?.invoke(false, "")
+                    notifySpeaking(false, "")
                     return@launch
                 }
-                onSpeakingChanged?.invoke(true, clean)
-                val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.${preset.audioExtension}")
-                when (
-                    val res = VoiceApiTester.synthesizeSpeech(
-                        preset = preset,
-                        baseUrl = settings.voiceEngineBaseUrl,
-                        apiKey = apiKey,
-                        model = settings.voiceEngineModel,
-                        voiceId = settings.voiceEngineVoiceId,
-                        text = clean,
-                        outputFile = outFile
-                    )
-                ) {
-                    is VoiceSynthesisResult.AudioFile -> playMp3Async(res.file, clean)
-                    is VoiceSynthesisResult.Error -> {
-                        withContext(Dispatchers.IO) { outFile.delete() }
-                        // Sem fallback silencioso: reporta erro real ao utilizador!
-                        onSpeechError?.invoke("Erro na voz natural (${preset.displayName}): ${res.message}")
-                        onSpeakingChanged?.invoke(false, "")
+                notifySpeaking(true, clean)
+                val fallbackModels = settings.voiceWorkingModelsCsv
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                val candidateModels = buildList {
+                    val primary = settings.voiceEngineModel.trim().ifBlank { preset.defaultModel }
+                    if (primary.isNotEmpty()) add(primary)
+                    fallbackModels.forEach { if (it !in this) add(it) }
+                }.take(3)
+
+                var succeeded = false
+                var lastErrorMsg = "Erro desconhecido na síntese de voz."
+                for (modelCandidate in candidateModels) {
+                    val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.${preset.audioExtension}")
+                    when (
+                        val res = VoiceApiTester.synthesizeSpeech(
+                            preset = preset,
+                            baseUrl = settings.voiceEngineBaseUrl,
+                            apiKey = apiKey,
+                            model = modelCandidate,
+                            voiceId = settings.voiceEngineVoiceId,
+                            text = clean,
+                            outputFile = outFile
+                        )
+                    ) {
+                        is VoiceSynthesisResult.AudioFile -> {
+                            succeeded = true
+                            playMp3Async(res.file, clean)
+                            break
+                        }
+                        is VoiceSynthesisResult.Error -> {
+                            withContext(Dispatchers.IO) { outFile.delete() }
+                            lastErrorMsg = res.message
+                        }
                     }
+                }
+                if (!succeeded) {
+                    // Sem fallback silencioso para voz robótica Android: reporta erro real!
+                    onSpeechError?.invoke("Erro na voz natural (${preset.displayName}): $lastErrorMsg")
+                    notifySpeaking(false, "")
                 }
             }
         } else {
             if (settings != null && settings.voiceEngineEnabled && preset == VoiceProviderPreset.GROQ) {
                 onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione Gemini, ElevenLabs, OpenAI ou Android Nativo.")
-                onSpeakingChanged?.invoke(false, "")
+                notifySpeaking(false, "")
                 return
             }
             speakNativeInternal(clean)
@@ -187,7 +219,7 @@ class SpeechOutputManager(
         if (apiKey.isBlank()) {
             return "Introduza a API Key de ${preset.displayName} antes de testar a voz."
         }
-        onSpeakingChanged?.invoke(true, sampleText)
+        notifySpeaking(true, sampleText)
         val outFile = File(appContext.cacheDir, "iaii_preview_${System.currentTimeMillis()}.${preset.audioExtension}")
         return when (
             val res = VoiceApiTester.synthesizeSpeech(
@@ -206,7 +238,7 @@ class SpeechOutputManager(
             }
             is VoiceSynthesisResult.Error -> {
                 withContext(Dispatchers.IO) { outFile.delete() }
-                onSpeakingChanged?.invoke(false, "")
+                notifySpeaking(false, "")
                 res.message
             }
         }
@@ -225,21 +257,21 @@ class SpeechOutputManager(
                 setDataSource(file.absolutePath)
                 setOnPreparedListener { mp ->
                     try {
-                        onSpeakingChanged?.invoke(true, utteranceText)
+                        notifySpeaking(true, utteranceText)
                         mp.start()
                     } catch (_: Exception) {
                         releasePlayer()
-                        onSpeakingChanged?.invoke(false, "")
+                        notifySpeaking(false, "")
                     }
                 }
                 setOnCompletionListener {
                     releasePlayer()
-                    onSpeakingChanged?.invoke(false, "")
+                    notifySpeaking(false, "")
                 }
                 setOnErrorListener { _, _, _ ->
                     releasePlayer()
                     onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz natural.")
-                    onSpeakingChanged?.invoke(false, "")
+                    notifySpeaking(false, "")
                     true
                 }
                 prepareAsync()
@@ -248,13 +280,13 @@ class SpeechOutputManager(
         } catch (e: Exception) {
             releasePlayer()
             onSpeechError?.invoke("Erro no leitor de voz: ${e.localizedMessage ?: "formato inválido"}")
-            onSpeakingChanged?.invoke(false, "")
+            notifySpeaking(false, "")
         }
     }
 
     private fun speakNativeInternal(message: String) {
         if (message.isBlank()) {
-            onSpeakingChanged?.invoke(false, "")
+            notifySpeaking(false, "")
             return
         }
         if (!ready || tts == null) {
@@ -263,7 +295,7 @@ class SpeechOutputManager(
             return
         }
         pendingNativeUtterance = message
-        onSpeakingChanged?.invoke(true, message)
+        notifySpeaking(true, message)
         tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "iaii_tts_${System.currentTimeMillis()}")
     }
 
@@ -271,6 +303,7 @@ class SpeechOutputManager(
         speakJob?.cancel()
         speakJob = null
         stopAudioOnly()
+        notifySpeaking(false, "")
     }
 
     private fun stopAudioOnly() {

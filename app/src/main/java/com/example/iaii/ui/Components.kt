@@ -93,17 +93,19 @@ fun StatusPill(
     modifier: Modifier = Modifier
 ) {
     val (bg, fg, dot) = when (state) {
-        AssistantState.READY -> Triple(
+        AssistantState.READY, AssistantState.COMPLETED -> Triple(
             MaterialTheme.colorScheme.primaryContainer,
             MaterialTheme.colorScheme.onPrimaryContainer,
             MaterialTheme.colorScheme.primary
         )
-        AssistantState.LISTENING, AssistantState.CHECKING, AssistantState.VERIFYING -> Triple(
+        AssistantState.LISTENING, AssistantState.CHECKING, AssistantState.VERIFYING,
+        AssistantState.UNDERSTANDING, AssistantState.RESPONDING -> Triple(
             MaterialTheme.colorScheme.secondaryContainer,
             MaterialTheme.colorScheme.onSecondaryContainer,
             MaterialTheme.colorScheme.secondary
         )
-        AssistantState.PLANNING, AssistantState.EXECUTING, AssistantState.RECOVERING -> Triple(
+        AssistantState.PLANNING, AssistantState.EXECUTING, AssistantState.RECOVERING,
+        AssistantState.AWAITING_CHOICE, AssistantState.AWAITING_AUTHORIZATION -> Triple(
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer,
             MaterialTheme.colorScheme.tertiary

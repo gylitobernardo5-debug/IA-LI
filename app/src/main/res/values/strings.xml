@@ -12,6 +12,7 @@
 
     <!-- Navegação -->
     <string name="nav_assistant">Assistente</string>
+    <string name="nav_prompt">Prompt</string>
     <string name="nav_engines">Motores</string>
     <string name="nav_apps">Aplicações</string>
     <string name="nav_diagnostics">Diagnóstico</string>
