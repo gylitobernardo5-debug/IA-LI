@@ -86,6 +86,8 @@ fun IaIiApp(
     val batchTestProgress by viewModel.batchTestProgress.collectAsStateWithLifecycle()
     val voiceKeyMasked by viewModel.voiceKeyMasked.collectAsStateWithLifecycle()
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
+    val discoveredVoiceModels by viewModel.discoveredVoiceModels.collectAsStateWithLifecycle()
+    val voiceTestProgress by viewModel.voiceTestProgress.collectAsStateWithLifecycle()
     val testingVoiceEngine by viewModel.testingVoiceEngine.collectAsStateWithLifecycle()
     val voiceEngineFeedback by viewModel.voiceEngineFeedback.collectAsStateWithLifecycle()
     val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
@@ -284,6 +286,9 @@ fun IaIiApp(
                             onSaveVoiceEngineConfig = viewModel::saveVoiceEngineConfig,
                             onTestVoiceEngine = viewModel::testVoiceApiConnection,
                             onPreviewVoiceEngine = viewModel::previewVoiceEngine,
+                            discoveredVoiceModels = discoveredVoiceModels,
+                            voiceTestProgress = voiceTestProgress,
+                            onTestAllVoiceModels = viewModel::testAllVoiceModels,
                             modifier = contentModifier
                         )
                     }

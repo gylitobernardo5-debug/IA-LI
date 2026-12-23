@@ -363,6 +363,7 @@ class ExecutionCoordinator(
         val isWorkflowThatSpeaksResult = plan.actions.any {
             it.action == ActionType.PLAYSTORE_INSTALL ||
                 it.action == ActionType.SEARCH_IN_APP ||
+                it.action == ActionType.CONVERSE_WITH_APP ||
                 it.action == ActionType.LIKE_VISIBLE_POSTS
         }
         if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1 && !isWorkflowThatSpeaksResult) {
@@ -541,7 +542,49 @@ class ExecutionCoordinator(
                 outcome.message
             }
             ActionType.SEARCH_IN_APP -> {
-                val outcome = smartWorkflows.runSearchInApp(action.target, action.text) { updateStatus(it) }
+                val dir = action.direction.lowercase()
+                val openFirst = dir == "open_first" || dir == "open_first_short"
+                val preferShort = dir == "open_first_short"
+                val outcome = smartWorkflows.runSearchInApp(
+                    appTarget = action.target,
+                    query = action.text,
+                    openFirstResult = openFirst,
+                    preferShort = preferShort
+                ) { updateStatus(it) }
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
+                outcome.message
+            }
+            ActionType.CONVERSE_WITH_APP -> {
+                _uiState.value = _uiState.value.copy(isContinuousLoopActive = true)
+                val outcome = try {
+                    smartWorkflows.runConverseWithAiApp(
+                        appTarget = action.target,
+                        initialGreeting = action.text.ifBlank { "Olá! Tudo bem contigo?" },
+                        aiReplyGenerator = { otherReply, _ ->
+                            val prompt = "Estás a conversar diretamente com a app ${action.target} pelo telemóvel do utilizador. " +
+                                "Ela respondeu: \"${otherReply.take(450)}\". " +
+                                "Escreve uma resposta curta e natural em português de Moçambique no campo 'reply' (máximo 1 frase), com actions=[] e goal_completed=true."
+                            when (
+                                val res = aiRepository.planCommand(
+                                    command = prompt,
+                                    sanitizedScreenSummary = null,
+                                    relevantApps = emptyList(),
+                                    recentHistory = emptyList()
+                                )
+                            ) {
+                                is AiPlanOutcome.Success -> res.plan.reply.take(220)
+                                is AiPlanOutcome.AllFailed -> null
+                            }
+                        },
+                        maxTurns = 4,
+                        onStatus = { updateStatus(it) }
+                    )
+                } finally {
+                    _uiState.value = _uiState.value.copy(isContinuousLoopActive = false)
+                }
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
                     speechOutputManager?.speak(outcome.message)

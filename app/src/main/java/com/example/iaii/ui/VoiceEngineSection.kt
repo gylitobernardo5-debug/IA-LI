@@ -33,13 +33,17 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.VoiceApiTester
+import com.example.iaii.voice.VoiceModelInfo
+import com.example.iaii.voice.VoiceModelTestStatus
 import com.example.iaii.voice.VoiceOption
 import com.example.iaii.voice.VoiceProviderPreset
 
 /**
  * Secção independente e opcional de MOTORES DE VOZ:
- * Permite configurar chave encriptada, modelo, listar/escolher vozes naturais reais,
- * testar ligação HTTPS e reproduzir amostra de voz natural (ElevenLabs / OpenAI / Custom).
+ * Permite configurar chave encriptada (Gemini / OpenAI / ElevenLabs / Personalizado),
+ * descobrir e testar todos os modelos com paginação real ("Testar todos e actualizar modelos"),
+ * escolher modelo e voz natural e reproduzir amostra real de áudio (sem fallback silencioso).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -51,7 +55,10 @@ fun VoiceEngineSection(
     feedback: String?,
     onSaveConfig: (providerId: String, baseUrl: String, model: String, voiceId: String, enabled: Boolean, newApiKey: String?) -> Unit,
     onTestConnection: (providerId: String, baseUrl: String, model: String, typedApiKey: String) -> Unit,
-    onPreviewVoice: (providerId: String, baseUrl: String, model: String, voiceId: String, typedApiKey: String) -> Unit
+    onPreviewVoice: (providerId: String, baseUrl: String, model: String, voiceId: String, typedApiKey: String) -> Unit,
+    discoveredModels: List<VoiceModelInfo> = emptyList(),
+    testProgress: String? = null,
+    onTestAllModels: (providerId: String, baseUrl: String, typedApiKey: String) -> Unit = { _, _, _ -> }
 ) {
     var selectedProviderId by remember(settings.voiceEngineProvider) {
         mutableStateOf(settings.voiceEngineProvider)
@@ -90,7 +97,7 @@ fun VoiceEngineSection(
     SectionCard {
         SectionHeader(
             title = "MOTORES DE VOZ (Opcional)",
-            subtitle = "Voz natural real via ElevenLabs, OpenAI ou endpoint HTTPS. Se o motor externo falhar, mostra o erro real (sem fallback silencioso). Chaves em AES-256."
+            subtitle = "Voz natural real via Gemini, ElevenLabs, OpenAI ou HTTPS. Se o motor externo falhar, mostra o erro real (sem voz robótica silenciosa). Chaves em AES-256."
         )
 
         Row(
@@ -165,17 +172,76 @@ fun VoiceEngineSection(
                     .fillMaxWidth()
                     .testTag("voice_engine_key_input")
             )
+            OutlinedButton(
+                onClick = {
+                    onTestAllModels(selectedProviderId, baseUrlInput, apiKeyInput)
+                },
+                enabled = !isTesting,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("voice_engine_test_all_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isTesting) "A testar modelos..." else "Testar todos e actualizar modelos")
+            }
+        }
+
+        if (!testProgress.isNullOrBlank()) {
+            InlineNoticeBanner(
+                text = testProgress,
+                modifier = Modifier.testTag("voice_engine_test_progress")
+            )
         }
 
         OutlinedTextField(
             value = modelInput,
             onValueChange = { modelInput = it },
-            label = { Text(if (preset.requiresApiKey) "Modelo de voz" else "Idioma/perfil local") },
+            label = { Text(if (preset.requiresApiKey) "Modelo de voz / áudio" else "Idioma/perfil local") },
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("voice_engine_model_input")
         )
+
+        if (discoveredModels.isNotEmpty() && preset.requiresApiKey) {
+            Text(
+                text = "Modelos detetados (${discoveredModels.size}) — toca para selecionar:",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                discoveredModels.take(18).forEach { modelInfo ->
+                    val capabilities = buildList {
+                        if (modelInfo.supportsAudioTts) add("Voz/TTS")
+                        if (modelInfo.supportsText) add("Texto")
+                        if (modelInfo.supportsAudioInput && !modelInfo.supportsAudioTts) add("Áudio")
+                    }.joinToString("+")
+                    val statusTag = when (modelInfo.status) {
+                        VoiceModelTestStatus.OK -> " ✓"
+                        VoiceModelTestStatus.QUOTA_LIMIT -> " 429"
+                        VoiceModelTestStatus.AUTH_ERROR -> " !"
+                        VoiceModelTestStatus.UNSUPPORTED -> " N/D"
+                        VoiceModelTestStatus.ERROR -> " ✕"
+                        VoiceModelTestStatus.UNTESTED -> ""
+                    }
+                    FilterChip(
+                        selected = modelInput.equals(modelInfo.id, ignoreCase = true),
+                        onClick = { modelInput = modelInfo.id },
+                        label = {
+                            Text(
+                                text = "${modelInfo.id} [$capabilities]$statusTag",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        modifier = Modifier.testTag("voice_model_${modelInfo.id}")
+                    )
+                }
+            }
+        }
 
         if (preset.supportsExternalTts) {
             OutlinedTextField(
@@ -187,12 +253,11 @@ fun VoiceEngineSection(
                     .fillMaxWidth()
                     .testTag("voice_engine_voice_id_input")
             )
-            val voicesToShow = if (availableVoices.isNotEmpty()) {
-                availableVoices
-            } else if (preset == VoiceProviderPreset.OPENAI) {
-                com.example.iaii.voice.VoiceApiTester.openAiStandardVoices
-            } else {
-                emptyList()
+            val voicesToShow = when {
+                availableVoices.isNotEmpty() -> availableVoices
+                preset == VoiceProviderPreset.GEMINI -> VoiceApiTester.geminiStandardVoices
+                preset == VoiceProviderPreset.OPENAI -> VoiceApiTester.openAiStandardVoices
+                else -> emptyList()
             }
             if (voicesToShow.isNotEmpty()) {
                 FlowRow(

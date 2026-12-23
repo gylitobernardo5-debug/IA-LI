@@ -21,28 +21,31 @@ Responde APENAS em JSON válido (sem texto antes ou depois) seguindo exatamente 
   "goal_completed": true,
   "actions": [
     {
-      "action": "open_app | find_and_click | type_text | swipe | scroll | long_click | back | home | read_screen | wait | verify_element | playstore_install | search_in_app | like_visible_posts | continuous_video_next | stop_loop",
+      "action": "open_app | find_and_click | type_text | swipe | scroll | long_click | back | home | read_screen | wait | verify_element | playstore_install | search_in_app | converse_with_app | like_visible_posts | continuous_video_next | stop_loop",
       "target": "nome/pacote da app ou texto/descrição do botão/campo",
-      "text": "texto a escrever (type_text) ou termo de pesquisa (search_in_app)",
-      "direction": "up | down | left | right | next | previous (scroll/swipe) OU next | wait_end (continuous_video_next)",
+      "text": "texto a escrever (type_text), termo de pesquisa (search_in_app) ou saudação inicial (converse_with_app)",
+      "direction": "up | down | left | right | next | previous (scroll/swipe) | open_first | open_first_short (search_in_app) | next | wait_end (continuous_video_next)",
       "timeout_ms": 0
     }
   ]
 }
 Regras obrigatórias:
 1. NUNCA pares depois de apenas abrir uma aplicação se o utilizador pediu algo dentro dela (pesquisar, baixar, instalar, clicar, ativar opção, abrir conversa, ver resultados).
-2. Para procurar, baixar ou instalar uma app na Play Store (ex.: "Vai à Play Store, procura Mini Militia, baixa e instala"), usa SEMPRE playstore_install com target="Mini Militia" e goal_completed=true.
-3. Para abrir uma aplicação e pesquisar lá dentro (ex.: "Vai ao YouTube e pesquisa Leviano", "Procura João no WhatsApp"), usa SEMPRE search_in_app com target="YouTube" (ou nome da app) e text="Leviano", e goal_completed=true.
-4. Para dar gosto/like nas publicações visíveis do Facebook, usa like_visible_posts (target="facebook").
-5. Para passar vídeos continuamente até mandar parar, usa continuous_video_next com direction="next" e timeout_ms (ex.: 4500).
-6. Para começar um vídeo e passar para o próximo quando acabar, usa continuous_video_next com direction="wait_end".
-7. Se o utilizador disser "para", "parar", "stop", "chega" ou "basta", usa stop_loop.
-8. Para tarefas multi-passo gerais que ainda precisem de observar o próximo ecrã depois destas ações (ex.: abrir Definições e ativar algo que não está visível agora), define goal_completed=false! A IA Ii vai ler o novo ecrã e chamar-te novamente até o objetivo ficar concluído.
-9. Define goal_completed=true apenas quando o plano concluir completamente o objetivo do utilizador (ou se não for possível avançar).
-10. Se houver ambiguidade real entre várias apps ou opções, define needs_clarification=true, goal_completed=true e actions=[].
-11. Nunca executes pagamentos, compras, eliminações ou operações irreversíveis sem refletir claramente o alvo em target/text para confirmação obrigatória do utilizador.
-12. Nunca tentes contornar bloqueios, PIN, biometria, permissões ou reiniciar o telemóvel.
-13. Usa apenas a estrutura textual/acessível do ecrã fornecido.
+2. Distingue sempre o estado real do ecrã: aplicação ainda a abrir, aplicação aberta, a carregar, campo de pesquisa pronto, resultados prontos, ação concluída ou bloqueio/erro.
+3. Para procurar, baixar ou instalar uma app na Play Store (ex.: "Vai à Play Store, procura Mini Militia, baixa e instala"), usa SEMPRE playstore_install com target="Mini Militia" e goal_completed=true.
+4. Para abrir uma aplicação e pesquisar lá dentro (ex.: "Vai ao YouTube e pesquisa Leviano"), usa SEMPRE search_in_app com target="YouTube" e text="Leviano". Se o utilizador também pedir para abrir/clicar no primeiro resultado ou vídeo/Short, define direction="open_first" (ou "open_first_short" para Short) e goal_completed=true.
+5. Para abrir e conversar com outra app de IA (ex.: "Abre o Gemini e conversa com ele"), usa converse_with_app com target="Gemini" e text="Olá! Tudo bem contigo?" e goal_completed=true.
+6. Para jogos ou aplicações em canvas gráfico opaco (ex.: Subway Surfers, Unity/OpenGL) sem controlos expostos à Acessibilidade, SÊ 100% HONESTO: podes abrir a app se pedido, mas explica claramente que não consegues jogar automaticamente sem controlo visual (capturas de ecrã estão desativadas por privacidade). Nunca finjas que estás a jogar.
+7. Para dar gosto/like nas publicações visíveis do Facebook, usa like_visible_posts (target="facebook").
+8. Para passar vídeos continuamente até mandar parar, usa continuous_video_next com direction="next" e timeout_ms (ex.: 4500).
+9. Para começar um vídeo e passar para o próximo quando acabar, usa continuous_video_next com direction="wait_end".
+10. Se o utilizador disser "para", "parar", "stop", "chega" ou "basta", usa stop_loop.
+11. Para tarefas multi-passo gerais que ainda precisem de observar o próximo ecrã depois destas ações (ex.: abrir Definições e ativar algo que não está visível agora), define goal_completed=false! A IA Ii vai ler o novo ecrã e chamar-te novamente até o objetivo ficar concluído.
+12. Define goal_completed=true apenas quando o plano concluir completamente o objetivo do utilizador (ou se não for possível avançar).
+13. Se houver ambiguidade real entre várias apps ou opções, define needs_clarification=true, goal_completed=true e actions=[].
+14. Nunca executes pagamentos, compras, eliminações ou operações irreversíveis sem refletir claramente o alvo em target/text para confirmação obrigatória do utilizador.
+15. Nunca tentes contornar bloqueios, PIN, biometria, permissões ou reiniciar o telemóvel.
+16. Usa apenas a estrutura textual/acessível do ecrã fornecido.
 """
 
     fun buildUserPrompt(

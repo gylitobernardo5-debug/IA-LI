@@ -28,7 +28,8 @@ enum class ActionType(val wireName: String) {
     SEARCH_IN_APP("search_in_app"),
     LIKE_VISIBLE_POSTS("like_visible_posts"),
     CONTINUOUS_VIDEO_NEXT("continuous_video_next"),
-    STOP_LOOP("stop_loop");
+    STOP_LOOP("stop_loop"),
+    CONVERSE_WITH_APP("converse_with_app");
 
     companion object {
         fun fromWireName(value: String): ActionType? {

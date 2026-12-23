@@ -4,5 +4,7 @@
         <item name="android:windowBackground">#050806</item>
         <item name="android:statusBarColor">#050806</item>
         <item name="android:navigationBarColor">#0A110D</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDisablePreview">true</item>
     </style>
 </resources>

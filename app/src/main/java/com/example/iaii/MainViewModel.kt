@@ -23,6 +23,8 @@ import com.example.iaii.storage.UserSettings
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceConnectionResult
 import com.example.iaii.voice.VoiceEvent
+import com.example.iaii.voice.VoiceModelInfo
+import com.example.iaii.voice.VoiceModelTestStatus
 import com.example.iaii.voice.VoiceOption
 import com.example.iaii.voice.VoiceProviderPreset
 import kotlinx.coroutines.CancellationException
@@ -102,6 +104,12 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
+
+    private val _discoveredVoiceModels = MutableStateFlow<List<VoiceModelInfo>>(emptyList())
+    val discoveredVoiceModels: StateFlow<List<VoiceModelInfo>> = _discoveredVoiceModels.asStateFlow()
+
+    private val _voiceTestProgress = MutableStateFlow<String?>(null)
+    val voiceTestProgress: StateFlow<String?> = _voiceTestProgress.asStateFlow()
 
     private val _voiceKeyMasked = MutableStateFlow(loadVoiceMaskedKey())
     val voiceKeyMasked: StateFlow<String> = _voiceKeyMasked.asStateFlow()
@@ -388,6 +396,9 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             when (val res = VoiceApiTester.testConnection(preset, baseUrl, keyToUse, model)) {
                 is VoiceConnectionResult.Ok -> {
                     _availableVoices.value = res.voices
+                    if (res.models.isNotEmpty()) {
+                        _discoveredVoiceModels.value = res.models
+                    }
                     if (res.voices.isNotEmpty() && settings.value.voiceEngineVoiceId.isBlank()) {
                         container.preferencesRepository.update {
                             it.copy(voiceEngineVoiceId = res.voices.first().id)
@@ -404,6 +415,64 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                     _voiceEngineFeedback.value = res.message
                 }
             }
+            _testingVoiceEngine.value = false
+        }
+    }
+
+    fun testAllVoiceModels(
+        providerId: String,
+        baseUrl: String,
+        typedApiKey: String
+    ) {
+        if (_testingVoiceEngine.value) return
+        viewModelScope.launch {
+            _testingVoiceEngine.value = true
+            _voiceTestProgress.value = "A iniciar descoberta e testes..."
+            val preset = VoiceProviderPreset.fromId(providerId)
+            val keyToUse = typedApiKey.trim().ifBlank {
+                container.secureKeyRepository.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT)
+            }
+            val result = VoiceApiTester.discoverAndTestAllModels(
+                preset = preset,
+                baseUrl = baseUrl,
+                apiKey = keyToUse
+            ) { tested, total, currentModel ->
+                _voiceTestProgress.value = if (total > 0) {
+                    "A testar ($tested/$total): $currentModel"
+                } else {
+                    currentModel
+                }
+            }
+            _discoveredVoiceModels.value = result.models
+            if (result.voices.isNotEmpty()) {
+                _availableVoices.value = result.voices
+            }
+            val bestTts = result.models.firstOrNull {
+                it.status == VoiceModelTestStatus.OK && it.supportsAudioTts
+            } ?: result.models.firstOrNull { it.supportsAudioTts }
+            if (result.fatalError == null) {
+                container.preferencesRepository.update { current ->
+                    val shouldUpdateModel = bestTts != null && (
+                        current.voiceEngineProvider != preset.id ||
+                            current.voiceEngineModel.isBlank() ||
+                            result.models.none { it.id.equals(current.voiceEngineModel, ignoreCase = true) && it.status == VoiceModelTestStatus.OK }
+                        )
+                    current.copy(
+                        voiceEngineProvider = preset.id,
+                        voiceEngineBaseUrl = baseUrl.trim().ifBlank { preset.defaultBaseUrl },
+                        voiceEngineModel = if (shouldUpdateModel && bestTts != null) bestTts.id else current.voiceEngineModel,
+                        voiceEngineVoiceId = current.voiceEngineVoiceId.ifBlank {
+                            result.voices.firstOrNull()?.id ?: preset.defaultVoiceId
+                        }
+                    )
+                }
+                if (typedApiKey.isNotBlank()) {
+                    container.secureKeyRepository.saveApiKey(VoiceApiTester.VOICE_API_KEY_SLOT, typedApiKey.trim())
+                    _voiceKeyMasked.value = loadVoiceMaskedKey()
+                }
+            }
+            _voiceEngineFeedback.value = result.summary
+            _voiceTestProgress.value = null
             _testingVoiceEngine.value = false
         }
     }

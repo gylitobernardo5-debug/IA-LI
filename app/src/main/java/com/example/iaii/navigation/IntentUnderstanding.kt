@@ -9,7 +9,18 @@ sealed interface ResolvedIntent {
     data object EmergencyStop : ResolvedIntent
     data object StopListening : ResolvedIntent
     data class PlayStoreInstall(val appName: String) : ResolvedIntent
-    data class SearchInApp(val appName: String, val query: String) : ResolvedIntent
+    data class SearchInApp(
+        val appName: String,
+        val query: String,
+        val openFirstResult: Boolean = false,
+        val preferShort: Boolean = false
+    ) : ResolvedIntent
+
+    data class ConverseWithAiApp(
+        val appName: String,
+        val initialGreeting: String = "Olá! Tudo bem contigo? Podemos conversar um pouco?"
+    ) : ResolvedIntent
+
     data object FacebookLikeVisible : ResolvedIntent
     data class ContinuousVideo(val mode: String, val intervalMs: Long) : ResolvedIntent
     data object DelegateToAi : ResolvedIntent
@@ -36,6 +47,9 @@ object IntentUnderstanding {
         "chrome" to "Chrome",
         "navegador" to "Chrome",
         "telegram" to "Telegram",
+        "gemini" to "Gemini",
+        "chatgpt" to "ChatGPT",
+        "chat gpt" to "ChatGPT",
         "definicoes" to "Definições",
         "configuracoes" to "Definições",
         "settings" to "Definições"
@@ -49,6 +63,14 @@ object IntentUnderstanding {
 
     private val installVerbs = listOf("baixa", "baixar", "descarrega", "descarregar", "instala", "instalar", "download", "obtem", "obter")
     private val searchVerbs = listOf("pesquisa", "pesquisar", "procura", "procurar", "busca", "buscar", "encontra", "encontrar", "mete", "coloca", "poe", "toca", "mostra")
+    private val openFirstRegex = Regex(
+        """\b(?:e\s+)?(?:clica|clicar|abre|abrir|toca|tocar|reproduz|reproduzir|entra|entrar)\s+(?:no|na|em)?\s*(?:o|a)?\s*(?:primeiro|1\.?º|1o)\s*(?:resultado|video|short|shorts|opcao|item)?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val converseTriggerRegex = Regex(
+        """\b(?:conversa|conversar|fala|falar|bate\s*papo|dialoga|dialogar|troca\s+ideias)\s+(?:com\s+(?:ele|ela|o\s+gemini|gemini|o\s+chatgpt|chatgpt|a\s+ia)|na\s+app|la)\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun understand(rawCommand: String): ResolvedIntent {
         val trimmed = rawCommand.trim()
@@ -73,14 +95,19 @@ object IntentUnderstanding {
             }
         }
 
-        // 4. Facebook gostos automáticos
+        // 4. Conversar com outra app de IA ("Abre o Gemini e conversa com ele")
+        extractConverseWithAiApp(norm)?.let { appName ->
+            return ResolvedIntent.ConverseWithAiApp(appName)
+        }
+
+        // 5. Facebook gostos automáticos
         if ((norm.contains("facebook") || norm.contains("feed") || norm.contains("publicac")) &&
             (norm.contains("gosto") || norm.contains("gostar") || norm.contains("like") || norm.contains("curtir"))
         ) {
             return ResolvedIntent.FacebookLikeVisible
         }
 
-        // 5. Vídeos contínuos
+        // 6. Vídeos contínuos
         if (norm.contains("video") && (norm.contains("continua") || norm.contains("passa") || norm.contains("proximo") || norm.contains("seguinte"))) {
             return if (norm.contains("acabar") || norm.contains("terminar") || norm.contains("fim")) {
                 ResolvedIntent.ContinuousVideo("wait_end", 4000L)
@@ -89,10 +116,10 @@ object IntentUnderstanding {
             }
         }
 
-        // 6. Pesquisar dentro de uma aplicação ("Vai ao YouTube e pesquisa Leviano", "Procura Leviano no YouTube")
-        extractAppSearch(trimmed, norm)?.let { (appName, query) ->
+        // 7. Pesquisar dentro de uma aplicação ("Vai ao YouTube, pesquisa Leviano e clica no primeiro resultado")
+        extractAppSearch(trimmed, norm)?.let { (appName, query, openFirst, preferShort) ->
             if (appName.isNotBlank() && query.isNotBlank()) {
-                return ResolvedIntent.SearchInApp(appName, query)
+                return ResolvedIntent.SearchInApp(appName, query, openFirstResult = openFirst, preferShort = preferShort)
             }
         }
 
@@ -110,13 +137,43 @@ object IntentUnderstanding {
             modelUsed = "workflow-playstore"
         )
         is ResolvedIntent.SearchInApp -> ActionPlan(
-            reply = "Vou abrir ${intent.appName} e pesquisar \"${intent.query}\".",
+            reply = if (intent.openFirstResult) {
+                "Vou abrir ${intent.appName}, pesquisar \"${intent.query}\" e abrir o primeiro resultado."
+            } else {
+                "Vou abrir ${intent.appName} e pesquisar \"${intent.query}\"."
+            },
             needsClarification = false,
             clarificationQuestion = "",
             goalCompleted = true,
-            actions = listOf(PlannedAction(ActionType.SEARCH_IN_APP, target = intent.appName, text = intent.query)),
+            actions = listOf(
+                PlannedAction(
+                    action = ActionType.SEARCH_IN_APP,
+                    target = intent.appName,
+                    text = intent.query,
+                    direction = when {
+                        intent.openFirstResult && intent.preferShort -> "open_first_short"
+                        intent.openFirstResult -> "open_first"
+                        else -> ""
+                    }
+                )
+            ),
             engineName = "Compreensão Natural",
             modelUsed = "workflow-search"
+        )
+        is ResolvedIntent.ConverseWithAiApp -> ActionPlan(
+            reply = "Vou abrir ${intent.appName} e iniciar uma conversa. Diz \"PARAR\" quando quiseres terminar.",
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(
+                PlannedAction(
+                    action = ActionType.CONVERSE_WITH_APP,
+                    target = intent.appName,
+                    text = intent.initialGreeting
+                )
+            ),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-converse"
         )
         ResolvedIntent.FacebookLikeVisible -> ActionPlan(
             reply = "Vou abrir o Facebook e dar gosto apenas nas publicações que ainda não têm gosto.",
@@ -149,20 +206,34 @@ object IntentUnderstanding {
         else -> null
     }
 
+    private fun extractConverseWithAiApp(norm: String): String? {
+        val targetApp = when {
+            norm.contains("gemini") -> "Gemini"
+            norm.contains("chatgpt") || norm.contains("chat gpt") -> "ChatGPT"
+            else -> return null
+        }
+        return if (converseTriggerRegex.containsMatchIn(norm) ||
+            norm.contains("conversa") ||
+            norm.contains("fala com") ||
+            norm.contains("falar com")
+        ) {
+            targetApp
+        } else {
+            null
+        }
+    }
+
     private fun extractPlayStoreInstallTarget(original: String, norm: String): String? {
         val mentionsPlayStore = norm.contains("play store") || norm.contains("playstore") || norm.contains("google play")
         val hasInstallVerb = installVerbs.any { containsWord(norm, it) }
         if (!hasInstallVerb) return null
-        // Evita disparar se estiver claramente a falar de outra app sem mencionar instalar/baixar app
         if (!mentionsPlayStore && (norm.contains("foto") || norm.contains("video") || norm.contains("musica") || norm.contains("pdf"))) {
             return null
         }
 
         val patterns = listOf(
-            // "Vai à Play Store, procura Mini Militia, baixa e instala"
-            Regex("""(?:procura|procurar|pesquisa|pesquisar|busca|buscar)\s+(?:o|a|por|pelo|pela|app|aplicacao)?\s*([^,.;]+?)(?:\s*,|\s+e\s+(?:baixa|baixar|instala|instalar|descarrega|descarregar)|$)""", RegexOption.IGNORE_CASE),
-            // "Baixa e instala Mini Militia na Play Store" / "Descarrega Mini Militia na Google Play"
-            Regex("""(?:baixa|baixar|descarrega|descarregar|instala|instalar|download|obtem|obter)(?:\s+e\s+(?:baixa|baixar|descarrega|descarregar|instala|instalar))?\s+(?:o|a|app|aplicacao|jogo)?\s*([^,.;]+?)(?:\s+(?:na|no|da|do|pela)\s+(?:google\s+play(?:\s*store)?|play\s*store)|$)""", RegexOption.IGNORE_CASE)
+            Regex("""(?:procura|procurar|pesquisa|pesquisar|busca|buscar)\s+(?:o|a|por|pelo|pela|app|aplicacao)?\s*([^,.;!?]+?)(?:\s*[,.;!?]|\s+e\s+(?:baixa|baixar|instala|instalar|descarrega|descarregar)|$)""", RegexOption.IGNORE_CASE),
+            Regex("""(?:baixa|baixar|descarrega|descarregar|instala|instalar|download|obtem|obter)(?:\s+e\s+(?:baixa|baixar|descarrega|descarregar|instala|instalar))?\s+(?:o|a|app|aplicacao|jogo)?\s*([^,.;!?]+?)(?:\s+(?:na|no|da|do|pela)\s+(?:google\s+play(?:\s*store)?|play\s*store)|\s*[,.;!?]|$)""", RegexOption.IGNORE_CASE)
         )
         for (regex in patterns) {
             val match = regex.find(norm)
@@ -174,9 +245,17 @@ object IntentUnderstanding {
         return null
     }
 
-    private fun extractAppSearch(original: String, norm: String): Pair<String, String>? {
+    private data class ParsedSearch(
+        val appName: String,
+        val query: String,
+        val openFirst: Boolean,
+        val preferShort: Boolean
+    )
+
+    private fun extractAppSearch(original: String, norm: String): ParsedSearch? {
         val matchedAlias = knownAppAliases.firstOrNull { (alias, _) ->
             alias != "play store" && alias != "playstore" && alias != "google play" &&
+                alias != "gemini" && alias != "chatgpt" && alias != "chat gpt" &&
                 norm.contains(alias)
         } ?: return null
 
@@ -184,9 +263,17 @@ object IntentUnderstanding {
         val hasSearchVerb = searchVerbs.any { containsWord(norm, it) }
         if (!hasSearchVerb) return null
 
+        val openFirst = openFirstRegex.containsMatchIn(norm) ||
+            norm.contains("primeiro resultado") ||
+            norm.contains("primeiro video") ||
+            norm.contains("primeiro short") ||
+            norm.contains("1o resultado") ||
+            norm.contains("1º resultado")
+        val preferShort = norm.contains("short")
+
         val verbGroup = searchVerbs.joinToString("|")
         val patterns = listOf(
-            // "Vai ao YouTube e pesquisa Leviano"
+            // "Vai ao YouTube, pesquisa Leviano e clica no primeiro resultado"
             Regex("""$aliasNorm.*?\b(?:$verbGroup)\b(?:\s+(?:por|sobre|a|o|uma|um|musica|musicas|video|videos|conversa|contacto|do|da|de|pelo|pela|no|na))*\s+([^,.;]+)""", RegexOption.IGNORE_CASE),
             // "Pesquisa Leviano no YouTube" / "Procura música Leviano no YouTube"
             Regex("""\b(?:$verbGroup)\b(?:\s+(?:por|sobre|a|o|uma|um|musica|musicas|video|videos|conversa|contacto|do|da|de|pelo|pela))*\s+([^,.;]+?)\s+(?:no|na|em|pelo|pela)\s+(?:o|a)?\s*$aliasNorm""", RegexOption.IGNORE_CASE)
@@ -197,7 +284,7 @@ object IntentUnderstanding {
             if (match != null) {
                 val query = cleanExtractedQuery(match.groupValues[1], aliasNorm)
                 if (query.isNotBlank()) {
-                    return appDisplay to toDisplayCasing(original, query)
+                    return ParsedSearch(appDisplay, toDisplayCasing(original, query), openFirst, preferShort)
                 }
             }
         }
@@ -217,7 +304,8 @@ object IntentUnderstanding {
     private fun cleanExtractedQuery(raw: String, aliasNorm: String): String {
         var s = raw.trim()
         s = s.replace(aliasNorm, "")
-        s = s.replace(Regex("""\b(por favor|pra mim|para mim|no|na|em|pelo|pela|e mostra os resultados|e abre|e reproduz|e toca)\b"""), "")
+        s = s.replace(openFirstRegex, "")
+        s = s.replace(Regex("""\b(e\s+mostra\s+os\s+resultados|e\s+abre\s+o\s+primeiro.*|e\s+clica\s+no\s+primeiro.*|e\s+reproduz\s+o\s+primeiro.*|e\s+toca\s+o\s+primeiro.*|por favor|pra mim|para mim|no|na|em|pelo|pela|e mostra os resultados|e abre|e reproduz|e toca)\b"""), "")
         s = s.replace(Regex("""^(o|a|os|as|um|uma|musica|musicas|video|videos|conversa|do|da|de)\s+"""), "")
         return s.replace(Regex("""\s+"""), " ").trim().trim(',', '.', ';', '!', '?')
     }

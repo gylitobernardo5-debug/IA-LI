@@ -133,7 +133,7 @@ class SpeechOutputManager(
                     return@launch
                 }
                 onSpeakingChanged?.invoke(true, clean)
-                val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.mp3")
+                val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.${preset.audioExtension}")
                 when (
                     val res = VoiceApiTester.synthesizeSpeech(
                         preset = preset,
@@ -156,7 +156,7 @@ class SpeechOutputManager(
             }
         } else {
             if (settings != null && settings.voiceEngineEnabled && preset == VoiceProviderPreset.GROQ) {
-                onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione ElevenLabs, OpenAI ou Android Nativo.")
+                onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione Gemini, ElevenLabs, OpenAI ou Android Nativo.")
                 onSpeakingChanged?.invoke(false, "")
                 return
             }
@@ -188,7 +188,7 @@ class SpeechOutputManager(
             return "Introduza a API Key de ${preset.displayName} antes de testar a voz."
         }
         onSpeakingChanged?.invoke(true, sampleText)
-        val outFile = File(appContext.cacheDir, "iaii_preview_${System.currentTimeMillis()}.mp3")
+        val outFile = File(appContext.cacheDir, "iaii_preview_${System.currentTimeMillis()}.${preset.audioExtension}")
         return when (
             val res = VoiceApiTester.synthesizeSpeech(
                 preset = preset,

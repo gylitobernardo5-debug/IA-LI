@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.VoiceModelInfo
 import com.example.iaii.voice.VoiceOption
 import java.util.Locale
 
@@ -60,6 +61,9 @@ fun SettingsScreen(
     onSaveVoiceEngineConfig: (String, String, String, String, Boolean, String?) -> Unit,
     onTestVoiceEngine: (String, String, String, String) -> Unit,
     onPreviewVoiceEngine: (String, String, String, String, String) -> Unit = { _, _, _, _, _ -> },
+    discoveredVoiceModels: List<VoiceModelInfo> = emptyList(),
+    voiceTestProgress: String? = null,
+    onTestAllVoiceModels: (String, String, String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -375,7 +379,10 @@ fun SettingsScreen(
                 feedback = voiceEngineFeedback,
                 onSaveConfig = onSaveVoiceEngineConfig,
                 onTestConnection = onTestVoiceEngine,
-                onPreviewVoice = onPreviewVoiceEngine
+                onPreviewVoice = onPreviewVoiceEngine,
+                discoveredModels = discoveredVoiceModels,
+                testProgress = voiceTestProgress,
+                onTestAllModels = onTestAllVoiceModels
             )
         }
     }

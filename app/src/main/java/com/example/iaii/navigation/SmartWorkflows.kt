@@ -18,11 +18,13 @@ data class WorkflowOutcome(
 )
 
 /**
- * Fluxos nativos de navegação inteligente com verificação real da árvore de acessibilidade:
- * 1) Play Store (abrir, esperar ecrã, pesquisar, abrir app correta, clicar Instalar, verificar progresso)
- * 2) Pesquisa em qualquer app (YouTube, WhatsApp, Chrome, Spotify, etc.)
- * 3) Facebook auto-gostos (nunca remove gostos já ativos)
- * 4) Vídeos contínuos (loop honesto com paragem prioritária)
+ * Fluxos nativos de navegação inteligente orientados por estado real do ecrã:
+ * Ciclo obrigatório: Observar -> Compreender -> Planear -> Agir -> Verificar -> Continuar.
+ * 1) Play Store (espera estado real, ignora anúncios, aceita variações claras ex.: Mini Militia Classic, instala e verifica)
+ * 2) Pesquisa em qualquer app com opção de abrir o primeiro resultado de vídeo/Short (ex.: YouTube -> "Leviano")
+ * 3) Conversar com outra app de IA (ex.: Gemini / ChatGPT) num ciclo controlado até "PARAR" ou limite
+ * 4) Facebook auto-gostos (nunca remove gostos já ativos)
+ * 5) Vídeos contínuos (loop honesto com paragem prioritária)
  */
 class SmartWorkflows(
     private val appDiscoveryManager: AppDiscoveryManager,
@@ -30,7 +32,7 @@ class SmartWorkflows(
 ) {
 
     // -------------------------------------------------------------------------
-    // 1. PLAY STORE: ABRIR, PESQUISAR, ABRIR PÁGINA, INSTALAR E VERIFICAR
+    // 1. PLAY STORE: ABRIR, ESPERAR ECRÃ, PESQUISAR, ABRIR APP CERTA, INSTALAR
     // -------------------------------------------------------------------------
     suspend fun runPlayStoreInstall(
         appName: String,
@@ -49,13 +51,26 @@ class SmartWorkflows(
         if (!launched) {
             return WorkflowOutcome(false, "Não foi possível abrir a Google Play Store neste dispositivo.")
         }
-        waitForPackage(service, PLAY_STORE_PACKAGE, timeoutMs = 6500L)
-        delay(650L)
+
+        val openedSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = PLAY_STORE_PACKAGE,
+            accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.RESULTS_READY, ScreenPhase.BLOCKED_OR_ERROR),
+            timeoutMs = 7000L
+        )
+        if (ScreenStateAnalyzer.analyze(openedSnap, PLAY_STORE_PACKAGE) == ScreenPhase.BLOCKED_OR_ERROR) {
+            return WorkflowOutcome(
+                false,
+                "A Play Store abriu com um aviso, início de sessão ou erro no ecrã. Resolve primeiro e tenta novamente."
+            )
+        }
 
         // Passo 2: abrir o campo de pesquisa (tenta lupa, separador Pesquisa ou barra de pesquisa).
         onStatus("A procurar onde pesquisar na Play Store...")
         var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         var attempt = 0
+        var unchangedClicks = 0
+        var prevFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
         while (!editableReady && attempt < 4 && currentCoroutineContext().isActive) {
             attempt++
             val clickedSearch = service.findAndClickSearch() ||
@@ -65,8 +80,16 @@ class SmartWorkflows(
                 service.findAndClickWithFallback("Pesquisar apps e jogos") ||
                 service.findAndClickWithFallback("Search apps & games") ||
                 service.findAndClickWithFallback("Search apps")
-            delay(if (clickedSearch) 750L else 550L)
-            editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
+            val snap = waitForChangeOrEditable(service, prevFp, timeoutMs = if (clickedSearch) 1400L else 600L)
+            editableReady = snap?.elements?.any { it.isEditable } == true
+            val newFp = snap?.fingerprint.orEmpty()
+            if (!editableReady && newFp == prevFp && clickedSearch) {
+                unchangedClicks++
+                if (unchangedClicks >= 2) break
+            } else {
+                unchangedClicks = 0
+                prevFp = newFp
+            }
         }
         if (!editableReady) {
             return WorkflowOutcome(
@@ -81,22 +104,22 @@ class SmartWorkflows(
         if (!typed) {
             return WorkflowOutcome(false, "Não foi possível escrever \"$cleanName\" no campo de pesquisa.")
         }
-        delay(450L)
+        delay(300L)
 
         val submitted = service.performImeSearch()
         if (!submitted) {
-            // Tenta carregar numa sugestão de autocompletar correspondente
             service.findAndClickWithFallback(cleanName)
         }
-        delay(1700L)
 
-        // Passo 4: analisar resultados reais da pesquisa e abrir a aplicação certa.
-        onStatus("A analisar os resultados da Play Store...")
-        var resultSnap = service.captureCurrentSnapshot()
-        if (resultSnap == null || resultSnap.elements.isEmpty()) {
-            delay(1100L)
-            resultSnap = service.captureCurrentSnapshot()
-        }
+        // Esperar ativamente pelos resultados reais (sem espera cega fixa).
+        onStatus("A aguardar os resultados da Play Store...")
+        var resultSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = PLAY_STORE_PACKAGE,
+            accepted = setOf(ScreenPhase.RESULTS_READY, ScreenPhase.ACTION_COMPLETED, ScreenPhase.BLOCKED_OR_ERROR),
+            lastQuery = cleanName,
+            timeoutMs = 7000L
+        )
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
             return WorkflowOutcome(false, "Os resultados da Play Store não ficaram disponíveis.")
         }
@@ -107,31 +130,31 @@ class SmartWorkflows(
             (service.findInstallButton() != null || detectPlayStoreInstallStatus(resultSnap) != InstallStatus.UNKNOWN)
 
         if (!alreadyOnDetail) {
-            val bestResult = findBestPlayStoreMatch(resultSnap, cleanName)
+            var bestResult = findBestPlayStoreMatch(resultSnap, cleanName)
             if (bestResult == null) {
                 // Tenta uma rolagem caso os anúncios estejam no topo
                 service.scroll("down")
-                delay(700L)
+                delay(550L)
                 val scrolledSnap = service.captureCurrentSnapshot()
-                val afterScrollMatch = scrolledSnap?.let { findBestPlayStoreMatch(it, cleanName) }
-                if (afterScrollMatch == null) {
-                    return WorkflowOutcome(
-                        false,
-                        "Não encontrei um resultado correspondente a \"$cleanName\" na Play Store."
-                    )
-                }
-                onStatus("A abrir a página de \"${afterScrollMatch.displayLabel.take(40)}\"...")
-                if (!service.findAndClickWithFallback(afterScrollMatch.displayLabel)) {
-                    service.clickElementBounds(afterScrollMatch.bounds)
-                }
-            } else {
-                onStatus("A abrir a página de \"${bestResult.displayLabel.take(40)}\"...")
-                if (!service.findAndClickWithFallback(bestResult.displayLabel)) {
-                    service.clickElementBounds(bestResult.bounds)
-                }
+                bestResult = scrolledSnap?.let { findBestPlayStoreMatch(it, cleanName) }
             }
-            delay(1500L)
-            pageSnap = service.captureCurrentSnapshot()
+            if (bestResult == null) {
+                return WorkflowOutcome(
+                    false,
+                    "Não encontrei um resultado correspondente a \"$cleanName\" na Play Store."
+                )
+            }
+            onStatus("A abrir a página de \"${bestResult.displayLabel.take(40)}\"...")
+            val beforeClickFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
+            if (!service.findAndClickWithFallback(bestResult.displayLabel)) {
+                service.clickElementBounds(bestResult.bounds)
+            }
+            pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 4500L)
+            if (pageSnap == null || pageSnap.fingerprint == beforeClickFp) {
+                // Alternativa: clique direto pelas coordenadas do elemento
+                service.clickElementBounds(bestResult.bounds)
+                pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 3000L)
+            }
         }
 
         // Passo 5: verificar se já está instalada ou em progresso.
@@ -149,7 +172,7 @@ class SmartWorkflows(
         while (installBtn == null && scrollTries < 2 && currentCoroutineContext().isActive) {
             scrollTries++
             service.scroll("down")
-            delay(600L)
+            delay(450L)
             installBtn = service.findInstallButton()
         }
         if (installBtn == null) {
@@ -177,7 +200,7 @@ class SmartWorkflows(
         val maxUnknownWaitMs = 9_000L
 
         while (currentCoroutineContext().isActive) {
-            delay(1500L)
+            delay(1400L)
             val snap = service.captureCurrentSnapshot()
             verifiedStatus = detectPlayStoreInstallStatus(snap)
             val elapsedMs = System.currentTimeMillis() - monitorStartMs
@@ -231,11 +254,13 @@ class SmartWorkflows(
     }
 
     // -------------------------------------------------------------------------
-    // 2. PESQUISAR EM QUALQUER APLICAÇÃO (ex.: YouTube -> "Leviano")
+    // 2. PESQUISAR EM QUALQUER APP (ex.: YouTube -> "Leviano" -> abrir 1.º resultado)
     // -------------------------------------------------------------------------
     suspend fun runSearchInApp(
         appTarget: String,
         query: String,
+        openFirstResult: Boolean = false,
+        preferShort: Boolean = false,
         onStatus: (String) -> Unit
     ): WorkflowOutcome {
         val cleanApp = appTarget.trim()
@@ -258,13 +283,23 @@ class SmartWorkflows(
         if (!launched) {
             return WorkflowOutcome(false, "Não foi possível abrir $cleanApp.")
         }
-        waitForPackage(service, resolvedPkg, timeoutMs = 6500L)
-        delay(700L)
+        val openedSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = resolvedPkg.substringBeforeLast('.').ifBlank { resolvedPkg },
+            accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.RESULTS_READY, ScreenPhase.BLOCKED_OR_ERROR),
+            timeoutMs = 7000L
+        )
+        val gameAssessment = ScreenStateAnalyzer.assessGameOrCustomAppControl(openedSnap)
+        if (gameAssessment.isOpaqueCanvasLikely) {
+            return WorkflowOutcome(false, gameAssessment.reason)
+        }
 
         // Tenta localizar e abrir o ícone ou barra de pesquisa (suporta lupa sem texto).
         onStatus("A localizar a pesquisa em $cleanApp...")
         var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         var searchTries = 0
+        var prevFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
+        var unchangedClicks = 0
         while (!editableReady && searchTries < 4 && currentCoroutineContext().isActive) {
             searchTries++
             val clicked = service.findAndClickSearch() ||
@@ -272,8 +307,16 @@ class SmartWorkflows(
                 service.findAndClickWithFallback("Pesquisa") ||
                 service.findAndClickWithFallback("Search") ||
                 service.findAndClickWithFallback("Procurar")
-            delay(if (clicked) 750L else 550L)
-            editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
+            val snap = waitForChangeOrEditable(service, prevFp, timeoutMs = if (clicked) 1400L else 600L)
+            editableReady = snap?.elements?.any { it.isEditable } == true
+            val newFp = snap?.fingerprint.orEmpty()
+            if (!editableReady && clicked && newFp == prevFp) {
+                unchangedClicks++
+                if (unchangedClicks >= 2) break
+            } else {
+                unchangedClicks = 0
+                prevFp = newFp
+            }
         }
 
         if (!editableReady) {
@@ -289,37 +332,220 @@ class SmartWorkflows(
         if (!typed) {
             return WorkflowOutcome(false, "Não foi possível escrever \"$cleanQuery\" na pesquisa de $cleanApp.")
         }
-        delay(450L)
+        delay(300L)
 
         val submitted = service.performImeSearch()
         if (!submitted) {
             service.findAndClickWithFallback(cleanQuery)
         }
-        delay(1400L)
 
-        val afterSnap = service.captureCurrentSnapshot()
+        // Aguardar estado real RESULTS_READY antes de decidir clicar!
+        onStatus("A aguardar os resultados de \"$cleanQuery\" em $cleanApp...")
+        val afterSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = resolvedPkg.substringBeforeLast('.').ifBlank { resolvedPkg },
+            accepted = setOf(ScreenPhase.RESULTS_READY, ScreenPhase.BLOCKED_OR_ERROR),
+            lastQuery = cleanQuery,
+            timeoutMs = 7000L
+        )
         val resultsVisible = afterSnap != null && (
-            afterSnap.fingerprint != beforeFingerprint ||
-                afterSnap.elements.any {
+            ScreenStateAnalyzer.analyze(afterSnap, "", cleanQuery) == ScreenPhase.RESULTS_READY ||
+                (afterSnap.fingerprint != beforeFingerprint && afterSnap.elements.any {
                     it.displayLabel.contains(cleanQuery, ignoreCase = true) && !it.isEditable
-                }
+                })
             )
 
-        return if (resultsVisible) {
+        if (!openFirstResult) {
+            return if (resultsVisible) {
+                WorkflowOutcome(
+                    true,
+                    "Pesquisa por \"$cleanQuery\" apresentada em $cleanApp. Estou pronto para o próximo comando."
+                )
+            } else {
+                WorkflowOutcome(
+                    true,
+                    "Escrevi \"$cleanQuery\" na pesquisa de $cleanApp e enviei o pedido. Confirma os resultados no ecrã."
+                )
+            }
+        }
+
+        if (afterSnap == null || !resultsVisible) {
+            return WorkflowOutcome(
+                false,
+                "Pesquisei \"$cleanQuery\" em $cleanApp, mas os resultados ainda não carregaram para clicar com segurança."
+            )
+        }
+
+        // Procurar o primeiro resultado real (vídeo ou Short), ignorando anúncios e chips de filtro.
+        var targetResult = ScreenStateAnalyzer.findFirstMediaResult(afterSnap, cleanQuery, preferShort)
+        if (targetResult == null) {
+            service.scroll("down")
+            delay(500L)
+            val scrolled = service.captureCurrentSnapshot()
+            targetResult = scrolled?.let { ScreenStateAnalyzer.findFirstMediaResult(it, cleanQuery, preferShort) }
+        }
+        if (targetResult == null) {
+            return WorkflowOutcome(
+                false,
+                "Os resultados de \"$cleanQuery\" apareceram em $cleanApp, mas não encontrei um vídeo ou resultado clicável seguro."
+            )
+        }
+
+        val targetTitle = targetResult.displayLabel.take(48)
+        onStatus("A abrir o primeiro resultado: \"$targetTitle\"...")
+        val preOpenFp = afterSnap.fingerprint
+        val clickedFirst = service.findAndClickWithFallback(targetResult.displayLabel) ||
+            service.clickElementBounds(targetResult.bounds)
+        if (!clickedFirst) {
+            return WorkflowOutcome(false, "Não consegui clicar no primeiro resultado de \"$cleanQuery\" em $cleanApp.")
+        }
+
+        val openedPlayerSnap = waitForChangeOrEditable(service, preOpenFp, timeoutMs = 4000L)
+        if (openedPlayerSnap == null || openedPlayerSnap.fingerprint == preOpenFp) {
+            // Recuperação: tenta clique por coordenadas uma única vez
+            service.clickElementBounds(targetResult.bounds)
+            delay(900L)
+        }
+        val finalSnap = service.captureCurrentSnapshot()
+        val openedConfirmed = finalSnap != null && (finalSnap.hasVideoPlayer || finalSnap.fingerprint != preOpenFp)
+
+        return if (openedConfirmed) {
             WorkflowOutcome(
                 true,
-                "Pesquisa por \"$cleanQuery\" apresentada em $cleanApp. Estou pronto para o próximo comando."
+                "Abri o primeiro resultado de \"$cleanQuery\" em $cleanApp (\"$targetTitle\")."
             )
         } else {
             WorkflowOutcome(
-                true,
-                "Escrevi \"$cleanQuery\" na pesquisa de $cleanApp e enviei o pedido. Confirma os resultados no ecrã."
+                false,
+                "Toquei no primeiro resultado (\"$targetTitle\"), mas não confirmei a abertura em $cleanApp."
             )
         }
     }
 
     // -------------------------------------------------------------------------
-    // 3. FACEBOOK: DAR GOSTO / LIKE EM PUBLICAÇÕES VISÍVEIS (SEM DESFAZER GOSTO)
+    // 3. CONVERSAR COM OUTRA APLICAÇÃO DE IA (ex.: Gemini, ChatGPT)
+    // -------------------------------------------------------------------------
+    suspend fun runConverseWithAiApp(
+        appTarget: String,
+        initialGreeting: String,
+        aiReplyGenerator: suspend (otherAiReply: String, turnNumber: Int) -> String?,
+        maxTurns: Int = 4,
+        onStatus: (String) -> Unit
+    ): WorkflowOutcome {
+        val cleanApp = appTarget.trim().ifBlank { "Gemini" }
+        val service = serviceProvider()
+            ?: return WorkflowOutcome(false, "Ativa o Serviço de Acessibilidade para conversar com $cleanApp.")
+
+        val allApps = appDiscoveryManager.getAllApps()
+        val resolvedPkg = resolvePackageName(cleanApp, allApps)
+        if (resolvedPkg == null) {
+            return WorkflowOutcome(false, "Não encontrei a aplicação \"$cleanApp\" instalada neste dispositivo.")
+        }
+
+        onStatus("A abrir $cleanApp...")
+        val launched = appDiscoveryManager.launchApp(resolvedPkg)
+        if (!launched) {
+            return WorkflowOutcome(false, "Não foi possível abrir $cleanApp.")
+        }
+
+        val expectedPart = resolvedPkg.substringBeforeLast('.').ifBlank { resolvedPkg }
+        val openedSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = expectedPart,
+            accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.BLOCKED_OR_ERROR),
+            timeoutMs = 7000L
+        )
+        if (ScreenStateAnalyzer.analyze(openedSnap, expectedPart) == ScreenPhase.BLOCKED_OR_ERROR) {
+            return WorkflowOutcome(
+                false,
+                "$cleanApp abriu com um aviso, início de sessão ou erro. Inicia sessão primeiro e tenta novamente."
+            )
+        }
+
+        var nextMessage = initialGreeting.trim().ifBlank { "Olá! Tudo bem contigo? Podemos conversar um pouco?" }
+        var completedTurns = 0
+        var lastReplyRead = ""
+
+        try {
+            while (completedTurns < maxTurns && currentCoroutineContext().isActive) {
+                val turn = completedTurns + 1
+                val snap = service.captureCurrentSnapshot()
+                if (snap?.elements?.any { it.isEditable } != true) {
+                    // Tenta ativar o campo de mensagem
+                    service.findAndClickWithFallback("Perguntar") ||
+                        service.findAndClickWithFallback("Mensagem") ||
+                        service.findAndClickWithFallback("Ask") ||
+                        service.findAndClickWithFallback("Message") ||
+                        service.findAndClickWithFallback("Escrever")
+                    delay(500L)
+                }
+
+                onStatus("[$cleanApp · Turno $turn/$maxTurns] A enviar: \"$nextMessage\"")
+                val beforeSendFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
+                if (!service.typeText("", nextMessage)) {
+                    return WorkflowOutcome(
+                        completedTurns > 0,
+                        "Não encontrei um campo de texto acessível em $cleanApp para enviar a mensagem (turnos concluídos: $completedTurns)."
+                    )
+                }
+                delay(300L)
+
+                val sendBtn = service.captureCurrentSnapshot()?.let { ScreenStateAnalyzer.findChatSendButton(it) }
+                val sent = if (sendBtn != null) {
+                    val label = sendBtn.text.ifBlank { sendBtn.contentDescription }
+                    (label.isNotBlank() && service.findAndClickWithFallback(label)) ||
+                        service.clickElementBounds(sendBtn.bounds)
+                } else {
+                    service.performImeSearch()
+                }
+                if (!sent) {
+                    return WorkflowOutcome(
+                        completedTurns > 0,
+                        "Escrevi a mensagem em $cleanApp, mas não consegui carregar no botão Enviar."
+                    )
+                }
+
+                onStatus("A aguardar resposta de $cleanApp...")
+                val reply = waitForStabilizedReply(service, beforeSendFp, nextMessage, lastReplyRead, timeoutMs = 14_000L)
+                if (reply.isNullOrBlank()) {
+                    return WorkflowOutcome(
+                        completedTurns > 0,
+                        "Enviei a mensagem a $cleanApp, mas não consegui ler a resposta acessível dentro do limite de espera."
+                    )
+                }
+                completedTurns++
+                lastReplyRead = reply
+                onStatus("$cleanApp respondeu: \"${reply.take(80)}\"")
+
+                if (completedTurns >= maxTurns || !currentCoroutineContext().isActive) {
+                    break
+                }
+                val generated = aiReplyGenerator(reply, completedTurns + 1)?.trim()
+                nextMessage = generated?.takeIf { it.isNotBlank() }
+                    ?: defaultFollowUpMessage(completedTurns)
+                delay(900L)
+            }
+        } catch (_: CancellationException) {
+            return WorkflowOutcome(
+                true,
+                "Conversa com $cleanApp interrompida a pedido do utilizador ($completedTurns turno(s) concluído(s))."
+            )
+        }
+
+        return WorkflowOutcome(
+            true,
+            "Conversa concluída com $cleanApp ($completedTurns turno(s)). Última resposta: \"${lastReplyRead.take(120)}\""
+        )
+    }
+
+    private fun defaultFollowUpMessage(turnCompleted: Int): String = when (turnCompleted) {
+        1 -> "Muito interessante! Podes dar-me um exemplo curto e prático?"
+        2 -> "Obrigado pela explicação. O que mais recomendas saber sobre isso?"
+        else -> "Obrigado pela conversa! Até já."
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. FACEBOOK: DAR GOSTO / LIKE EM PUBLICAÇÕES VISÍVEIS (SEM DESFAZER GOSTO)
     // -------------------------------------------------------------------------
     suspend fun runFacebookLikeVisible(
         maxLikes: Int = 5,
@@ -336,8 +562,12 @@ class SmartWorkflows(
             if (!opened) {
                 return WorkflowOutcome(false, "Facebook não está instalado ou não pôde ser aberto.")
             }
-            waitForPackage(service, "facebook", timeoutMs = 4500L)
-            delay(800L)
+            waitForPhase(
+                service = service,
+                expectedPackagePart = "facebook",
+                accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.RESULTS_READY),
+                timeoutMs = 5000L
+            )
         }
 
         var likedCount = 0
@@ -358,7 +588,7 @@ class SmartWorkflows(
                 onStatus("A procurar mais publicações visíveis...")
                 val moved = service.scroll("down") || service.performSwipe("down")
                 if (!moved) break
-                delay(850L)
+                delay(650L)
                 continue
             }
 
@@ -377,7 +607,7 @@ class SmartWorkflows(
             } else {
                 service.clickElementBounds(candidate.bounds)
             }
-            delay(450L)
+            delay(350L)
 
             if (clicked) {
                 likedCount++
@@ -402,7 +632,7 @@ class SmartWorkflows(
     }
 
     // -------------------------------------------------------------------------
-    // 4. VÍDEOS CONTÍNUOS (LOOP COM PARAGEM PRIORITÁRIA E METADADOS HONESTOS)
+    // 5. VÍDEOS CONTÍNUOS (LOOP COM PARAGEM PRIORITÁRIA E METADADOS HONESTOS)
     // -------------------------------------------------------------------------
     suspend fun runContinuousVideoLoop(
         mode: String,
@@ -445,7 +675,7 @@ class SmartWorkflows(
 
                 onStatus("A passar para o próximo vídeo...")
                 val moved = service.findNextVideo()
-                delay(700L)
+                delay(650L)
                 val nextSnap = service.captureCurrentSnapshot()
                 val nextFingerprint = nextSnap?.fingerprint.orEmpty()
 
@@ -476,19 +706,74 @@ class SmartWorkflows(
         )
     }
 
-    private suspend fun waitForPackage(
+    // -------------------------------------------------------------------------
+    // HELPERS ORIENTADOS A EVENTOS / ESTADO REAL (SEM ATRASOS CEGOS)
+    // -------------------------------------------------------------------------
+    private suspend fun waitForPhase(
         service: IaIiAccessibilityService,
         expectedPackagePart: String,
-        timeoutMs: Long
-    ) {
+        accepted: Set<ScreenPhase>,
+        lastQuery: String = "",
+        timeoutMs: Long = 6500L
+    ): ScreenSnapshot? {
         val deadline = System.currentTimeMillis() + timeoutMs
+        var latest: ScreenSnapshot? = null
         while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
-            val pkg = service.captureCurrentSnapshot()?.packageName.orEmpty()
-            if (pkg.contains(expectedPackagePart, ignoreCase = true)) {
-                return
+            latest = service.captureCurrentSnapshot()
+            val phase = ScreenStateAnalyzer.analyze(latest, expectedPackagePart, lastQuery)
+            if (phase in accepted) {
+                return latest
             }
-            delay(300L)
+            delay(POLL_INTERVAL_MS)
         }
+        return latest
+    }
+
+    private suspend fun waitForChangeOrEditable(
+        service: IaIiAccessibilityService,
+        previousFingerprint: String,
+        timeoutMs: Long = 2000L
+    ): ScreenSnapshot? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var latest: ScreenSnapshot? = null
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            latest = service.captureCurrentSnapshot()
+            if (latest != null && (latest.fingerprint != previousFingerprint || latest.elements.any { it.isEditable })) {
+                return latest
+            }
+            delay(POLL_INTERVAL_MS)
+        }
+        return latest
+    }
+
+    private suspend fun waitForStabilizedReply(
+        service: IaIiAccessibilityService,
+        beforeSendFingerprint: String,
+        sentMessage: String,
+        previousReply: String,
+        timeoutMs: Long = 14_000L
+    ): String? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var candidate = ""
+        var stableTicks = 0
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            delay(650L)
+            val snap = service.captureCurrentSnapshot() ?: continue
+            if (snap.fingerprint == beforeSendFingerprint) continue
+            val extracted = ScreenStateAnalyzer.extractLatestAssistantReply(snap, sentMessage).orEmpty()
+            if (extracted.isNotBlank() && extracted != previousReply) {
+                if (extracted == candidate) {
+                    stableTicks++
+                    if (stableTicks >= 2) {
+                        return candidate
+                    }
+                } else {
+                    candidate = extracted
+                    stableTicks = 0
+                }
+            }
+        }
+        return candidate.takeIf { it.isNotBlank() && it != previousReply }
     }
 
     private fun resolvePackageName(
@@ -501,6 +786,8 @@ class SmartWorkflows(
             norm.contains("play store") || norm.contains("playstore") || norm.contains("google play") -> PLAY_STORE_PACKAGE
             norm.contains("facebook lite") -> FACEBOOK_LITE_PACKAGE
             norm.contains("facebook") -> FACEBOOK_PACKAGE
+            norm.contains("gemini") || norm.contains("bard") -> GEMINI_APP_PACKAGE
+            norm.contains("chatgpt") || norm.contains("chat gpt") -> CHATGPT_APP_PACKAGE
             else -> null
         }
         if (knownPkg != null && (installed.isEmpty() || installed.any { it.packageName == knownPkg })) {
@@ -521,16 +808,17 @@ class SmartWorkflows(
         const val YOUTUBE_PACKAGE = "com.google.android.youtube"
         const val FACEBOOK_PACKAGE = "com.facebook.katana"
         const val FACEBOOK_LITE_PACKAGE = "com.facebook.lite"
+        const val GEMINI_APP_PACKAGE = "com.google.android.apps.bard"
+        const val CHATGPT_APP_PACKAGE = "com.openai.chatgpt"
+        private const val POLL_INTERVAL_MS = 250L
         private const val MIN_VIDEO_INTERVAL_MS = 2000L
         private const val MAX_VIDEO_INTERVAL_MS = 30_000L
         private const val MAX_STUCK_ATTEMPTS = 3
 
         private val timePairRegex = Regex("""(\d{1,2}):(\d{2})\s*/\s*(\d{1,2}):(\d{2})""")
         private val singleTimeRegex = Regex("""\b(\d{1,2}):(\d{2})\b""")
+        private val percentRegex = Regex("""\b(\d{1,3})\s*%""")
 
-        /**
-         * Verifica se a frase do utilizador é um comando prioritário de paragem imediata.
-         */
         fun isEmergencyStopPhrase(raw: String): Boolean {
             val norm = ScreenElement.normalizeToken(raw)
             val exactTriggers = setOf(
@@ -542,8 +830,9 @@ class SmartWorkflows(
         }
 
         /**
-         * Escolhe o primeiro resultado que corresponde de facto ao nome solicitado.
-         * Exige correspondência real dos tokens para nunca instalar uma aplicação diferente.
+         * Escolhe o primeiro resultado correspondente ao nome pedido na Play Store,
+         * aceitando variações claras (ex.: "Mini Militia Classic", "Mini Militia - War.io"),
+         * ignorando anúncios patrocinados e rejeitando aplicações sem relação.
          */
         fun findBestPlayStoreMatch(snapshot: ScreenSnapshot, requestedName: String): ScreenElement? {
             val queryNorm = ScreenElement.normalizeToken(requestedName)
@@ -560,17 +849,18 @@ class SmartWorkflows(
                         !el.isInstallButton &&
                         !labelNorm.startsWith("patrocinado") &&
                         !labelNorm.startsWith("sponsored") &&
+                        !labelNorm.contains("anuncio") &&
                         label.length >= 2 &&
-                        label.length <= 100
+                        label.length <= 120
                 }
                 .mapNotNull { el ->
                     val labelNorm = ScreenElement.normalizeToken(el.displayLabel)
                     val score = when {
                         labelNorm == queryNorm -> 100
-                        labelNorm.startsWith(queryNorm) -> 90
-                        labelNorm.contains(queryNorm) -> 80
-                        queryTokens.size >= 2 && queryTokens.all { labelNorm.contains(it) } -> 75
-                        queryTokens.size == 1 && labelNorm.split(Regex("\\s+")).contains(queryTokens[0]) -> 70
+                        labelNorm.startsWith(queryNorm) -> 92
+                        labelNorm.contains(queryNorm) -> 85
+                        queryTokens.size >= 2 && queryTokens.all { labelNorm.contains(it) } -> 78
+                        queryTokens.size == 1 && labelNorm.split(Regex("""[\s\-:]+""")).contains(queryTokens[0]) -> 70
                         else -> 0
                     }
                     if (score >= 70) el to score else null
@@ -579,8 +869,6 @@ class SmartWorkflows(
                 .firstOrNull()
                 ?.first
         }
-
-        private val percentRegex = Regex("""\b(\d{1,3})\s*%""")
 
         fun extractDownloadProgress(snapshot: ScreenSnapshot?): String {
             if (snapshot == null) return ""
