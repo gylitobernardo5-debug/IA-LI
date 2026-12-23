@@ -5,6 +5,7 @@ import com.example.iaii.engines.EngineCompletionResult
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.EngineRegistry
 import com.example.iaii.engines.EngineTestResult
+import com.example.iaii.engines.ModelCapabilityCategory
 import com.example.iaii.engines.ModelCatalogItem
 import com.example.iaii.engines.ModelHealthStatus
 import com.example.iaii.engines.ModelProbeResult
@@ -310,7 +311,9 @@ class AiOrchestrator(
             return "Nenhum modelo encontrado para testar."
         }
 
-        val candidates = catalog.filter { it.supportsGeneration }
+        val candidates = catalog.filter {
+            it.supportsGeneration && it.category == ModelCapabilityCategory.INTELLIGENCE
+        }
         val total = candidates.size
         var functionalCount = 0
         var quotaCount = 0

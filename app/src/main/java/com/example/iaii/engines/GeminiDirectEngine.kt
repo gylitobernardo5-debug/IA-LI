@@ -249,7 +249,7 @@ class GeminiDirectEngine(
         var nextPageToken = ""
         var pages = 0
 
-        while (pages < 10) {
+        while (pages < 30) {
             pages++
             val url = if (nextPageToken.isBlank()) {
                 "$cleanBase/models?pageSize=100"

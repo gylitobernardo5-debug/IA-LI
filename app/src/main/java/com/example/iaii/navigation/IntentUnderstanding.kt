@@ -161,8 +161,8 @@ object IntentUnderstanding {
         val patterns = listOf(
             // "Vai à Play Store, procura Mini Militia, baixa e instala"
             Regex("""(?:procura|procurar|pesquisa|pesquisar|busca|buscar)\s+(?:o|a|por|pelo|pela|app|aplicacao)?\s*([^,.;]+?)(?:\s*,|\s+e\s+(?:baixa|baixar|instala|instalar|descarrega|descarregar)|$)""", RegexOption.IGNORE_CASE),
-            // "Baixa e instala Mini Militia na Play Store"
-            Regex("""(?:baixa|baixar|descarrega|descarregar|instala|instalar|download|obtem|obter)(?:\s+e\s+(?:baixa|baixar|descarrega|descarregar|instala|instalar))?\s+(?:o|a|app|aplicacao|jogo)?\s*([^,.;]+?)(?:\s+(?:na|no|da|do|pela)\s+(?:google\s+)?play\s*store|$)""", RegexOption.IGNORE_CASE)
+            // "Baixa e instala Mini Militia na Play Store" / "Descarrega Mini Militia na Google Play"
+            Regex("""(?:baixa|baixar|descarrega|descarregar|instala|instalar|download|obtem|obter)(?:\s+e\s+(?:baixa|baixar|descarrega|descarregar|instala|instalar))?\s+(?:o|a|app|aplicacao|jogo)?\s*([^,.;]+?)(?:\s+(?:na|no|da|do|pela)\s+(?:google\s+play(?:\s*store)?|play\s*store)|$)""", RegexOption.IGNORE_CASE)
         )
         for (regex in patterns) {
             val match = regex.find(norm)
@@ -207,7 +207,7 @@ object IntentUnderstanding {
     private fun cleanExtractedTarget(raw: String, removePlayStore: Boolean): String {
         var s = raw.trim()
         if (removePlayStore) {
-            s = s.replace(Regex("""\b(na|no|da|do|pela|google)?\s*play\s*store\b"""), "")
+            s = s.replace(Regex("""\b(na|no|da|do|pela)?\s*(google\s+play(\s*store)?|play\s*store)\b"""), "")
         }
         s = s.replace(Regex("""\b(baixa|baixar|instala|instalar|descarrega|descarregar|por favor|pra mim|para mim|agora)\b"""), "")
         s = s.replace(Regex("""^(o|a|os|as|um|uma|app|aplicacao|aplicativo|jogo)\s+"""), "")

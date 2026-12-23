@@ -39,6 +39,9 @@ class VoiceRecognizerManager(
     private var sessionActive: Boolean = false
     private var continuousSessionWanted: Boolean = false
     private var pausedForTts: Boolean = false
+    private var commandInProgress: Boolean = false
+    private var lastSpokenReplyNorm: String = ""
+    private var lastSpokenReplyAtMs: Long = 0L
     private var activeLanguageTag: String = "pt-MZ"
     private var activeSilenceTimeoutMs: Long = DEFAULT_SILENCE_TIMEOUT_MS
     private var lastVoiceTranscript: String = ""
@@ -52,13 +55,13 @@ class VoiceRecognizerManager(
     }
 
     private val restartRunnable = Runnable {
-        if (sessionActive && !pausedForTts) {
+        if (sessionActive && !pausedForTts && !commandInProgress) {
             beginRecognizerPass()
         }
     }
 
     private val continuousResumeRunnable = Runnable {
-        if (continuousSessionWanted && !pausedForTts && !sessionActive) {
+        if (continuousSessionWanted && !pausedForTts && !commandInProgress && !sessionActive) {
             startPassInternal()
         }
     }
@@ -103,6 +106,14 @@ class VoiceRecognizerManager(
         startPassInternal()
     }
 
+    fun recordSpokenReply(text: String) {
+        val clean = normalizeForEcho(text)
+        if (clean.length >= 6) {
+            lastSpokenReplyNorm = clean
+            lastSpokenReplyAtMs = System.currentTimeMillis()
+        }
+    }
+
     fun pauseForSpeaking() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { pauseForSpeaking() }
@@ -117,16 +128,30 @@ class VoiceRecognizerManager(
         destroyRecognizerOnly()
     }
 
-    fun resumeAfterSpeaking(delayMs: Long = 350L) {
+    fun resumeAfterSpeaking(delayMs: Long = 500L) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { resumeAfterSpeaking(delayMs) }
             return
         }
         pausedForTts = false
-        if (continuousSessionWanted && !sessionActive) {
+        if (continuousSessionWanted && !commandInProgress && !sessionActive) {
             mainHandler.removeCallbacks(continuousResumeRunnable)
             mainHandler.postDelayed(continuousResumeRunnable, delayMs)
         }
+    }
+
+    /**
+     * Marca um comando como em execução para evitar reiniciar o microfone durante
+     * síntese de voz remota ou passos de automação (exceto quando o loop contínuo
+     * de vídeos precisar ouvir "PARAR").
+     */
+    fun notifyCommandStarted() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { notifyCommandStarted() }
+            return
+        }
+        commandInProgress = true
+        mainHandler.removeCallbacks(continuousResumeRunnable)
     }
 
     /**
@@ -137,6 +162,7 @@ class VoiceRecognizerManager(
             mainHandler.post { notifyCommandFinished() }
             return
         }
+        commandInProgress = false
         if (continuousSessionWanted && !pausedForTts && !sessionActive) {
             mainHandler.removeCallbacks(continuousResumeRunnable)
             mainHandler.postDelayed(continuousResumeRunnable, 450L)
@@ -428,16 +454,23 @@ class VoiceRecognizerManager(
         accumulatedSegments.clear()
         destroyRecognizerOnly()
         if (isMeaningfulSpeech(finalPhrase)) {
+            if (isLikelyEchoOfReply(finalPhrase, lastSpokenReplyNorm, lastSpokenReplyAtMs, System.currentTimeMillis())) {
+                // Ignora eco acidental da própria voz do assistente e continua a ouvir!
+                if (continuousSessionWanted && !pausedForTts && !commandInProgress) {
+                    mainHandler.postDelayed(continuousResumeRunnable, 300L)
+                }
+                return
+            }
             lastVoiceTranscript = finalPhrase
             _state.value = VoiceEvent.Final(finalPhrase)
             onFinalTranscript(finalPhrase)
             // Em modo contínuo, se o comando não desligar a escuta, será retomada
             // via notifyCommandFinished() ou após o TTS concluir.
-            if (continuousSessionWanted && !pausedForTts) {
+            if (continuousSessionWanted && !pausedForTts && !commandInProgress) {
                 mainHandler.removeCallbacks(continuousResumeRunnable)
-                mainHandler.postDelayed(continuousResumeRunnable, 1800L)
+                mainHandler.postDelayed(continuousResumeRunnable, 2200L)
             }
-        } else if (continuousSessionWanted && !pausedForTts) {
+        } else if (continuousSessionWanted && !pausedForTts && !commandInProgress) {
             mainHandler.postDelayed(continuousResumeRunnable, 300L)
         } else {
             _state.value = VoiceEvent.Error("Nenhuma frase válida detetada. Tente novamente.", 0)
@@ -472,6 +505,7 @@ class VoiceRecognizerManager(
     private fun stopInternal(disableContinuous: Boolean) {
         sessionActive = false
         pausedForTts = false
+        commandInProgress = false
         if (disableContinuous) {
             continuousSessionWanted = false
             _continuousActive.value = false
@@ -543,6 +577,42 @@ class VoiceRecognizerManager(
                 }
             }
             return result.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+        }
+
+        fun normalizeForEcho(raw: String): String {
+            return raw.lowercase()
+                .replace(Regex("[^a-z0-9áàâãéèêíìóòôõúùç ]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        /**
+         * Protege contra auto-reconhecimento quando o microfone retoma logo após a
+         * resposta falada (TTS) do assistente.
+         */
+        fun isLikelyEchoOfReply(
+            transcript: String,
+            lastReplyNormalized: String,
+            lastReplyAtMs: Long,
+            nowMs: Long,
+            windowMs: Long = 12_000L
+        ): Boolean {
+            if (lastReplyNormalized.length < 6) return false
+            if (nowMs - lastReplyAtMs > windowMs) return false
+            val tNorm = normalizeForEcho(transcript)
+            if (tNorm.length < 6) return false
+            // Nunca bloquear comandos de paragem imediata!
+            if (tNorm in setOf("para", "parar", "stop", "chega", "basta", "cancela", "cancelar", "desliga o microfone")) {
+                return false
+            }
+            if (lastReplyNormalized.contains(tNorm) || tNorm.contains(lastReplyNormalized)) {
+                return true
+            }
+            val tWords = tNorm.split(' ').filter { it.length >= 3 }.toSet()
+            val rWords = lastReplyNormalized.split(' ').filter { it.length >= 3 }.toSet()
+            if (tWords.size < 2 || rWords.isEmpty()) return false
+            val overlap = tWords.intersect(rWords).size.toFloat() / tWords.size.toFloat()
+            return overlap >= 0.72f
         }
     }
 }

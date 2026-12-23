@@ -128,6 +128,8 @@ class IaIiRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("test_all_models_groq").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("toggle_catalog_groq").performScrollTo().assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("cat_intelligence_groq").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("cat_speech_to_text_groq").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("catalog_search_groq").performScrollTo().assertIsDisplayed()
     }
 

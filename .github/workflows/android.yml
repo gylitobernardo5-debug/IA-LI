@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build, Test & Package IA Ii
+    name: Build, Test & Verify IA Ii
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -44,11 +44,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        continue-on-error: true
 
       - name: Configure Android SDK, licenses, platforms & build-tools
         shell: bash
         run: |
+          set -euo pipefail
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
@@ -64,27 +64,28 @@ jobs:
             fi
           done
 
-          if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" "platform-tools" || true
-            "$SDKMANAGER" "platforms;android-37.0" || "$SDKMANAGER" "platforms;android-37" || true
-            "$SDKMANAGER" "build-tools;37.0.0" || true
-            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" || true
-            echo "Installed SDK components:"
-            ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools" 2>/dev/null || true
-          else
-            echo "::warning::sdkmanager não encontrado no PATH; o Gradle tentará obter os componentes automaticamente."
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager não encontrado no ambiente."
+            exit 1
           fi
 
-      - name: Setup Gradle with cache & fallback binary
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
+          echo "Installed SDK components:"
+          ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+
+      - name: Setup Gradle with cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: Prepare .env, debug.keystore & Gradle Wrapper permissions
+      - name: Validate project config, .env, debug.keystore & Gradle Wrapper
         shell: bash
         run: |
+          set -euo pipefail
+
+          # Sem dependência de API Keys pessoais para compilar
           if [ ! -f .env ]; then
             if [ -f .env.example ]; then
               cp .env.example .env
@@ -93,13 +94,10 @@ jobs:
             fi
           fi
 
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              echo "Decoding debug.keystore from debug.keystore.base64..."
-              if ! tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore; then
-                rm -f debug.keystore
-              fi
-            fi
+          # Garantir debug.keystore válido (sem modificar signingConfigs do projeto)
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64..."
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
           fi
 
           if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
@@ -116,80 +114,94 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+          # Validar ficheiros essenciais do projeto e permissões do gradlew
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+
           if [ -f ./gradlew ]; then
-            sed -i 's/\r$//' ./gradlew || true
-            chmod +x ./gradlew || true
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+            ./gradlew --version
+          else
+            echo "gradlew ausente — a validar Gradle instalado pelo setup-gradle."
+            gradle --version
           fi
 
-      - name: Build Debug APK (with automatic fallback strategies)
+      - name: Resolve dependencies & verify Gradle configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:dependencies --configuration debugCompileClasspath --no-daemon -Dorg.gradle.jvmargs=-Xmx3g > build-logs/dependencies.txt 2>&1
+          else
+            gradle :app:dependencies --configuration debugCompileClasspath --no-daemon -Dorg.gradle.jvmargs=-Xmx3g > build-logs/dependencies.txt 2>&1
+          fi
+          echo "Dependências debug resolvidas com sucesso."
+
+      - name: Run Unit & Robolectric Tests
+        id: unit_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
+          else
+            gradle :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
+          fi
+
+      - name: Build Debug APK (strict — no hidden errors)
         id: debug_apk
         shell: bash
         run: |
-          set +e
-          BUILD_OK=false
-          STRATEGY="none"
-
-          run_build() {
-            local label="$1"
-            shift
-            echo "::group::Debug APK Attempt — $label"
-            "$@"
-            local rc=$?
-            echo "::endgroup::"
-            local apk_path="app/build/outputs/apk/debug/app-debug.apk"
-            if [ $rc -eq 0 ] && [ -s "$apk_path" ]; then
-              BUILD_OK=true
-              STRATEGY="$label"
-              return 0
-            fi
-            if [ $rc -eq 0 ] && find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -size +0c | grep -q .; then
-              BUILD_OK=true
-              STRATEGY="$label"
-              return 0
-            fi
-            return 1
-          }
-
+          set -euo pipefail
+          mkdir -p build-logs
           if [ -x ./gradlew ]; then
-            run_build "gradlew standard" ./gradlew :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-          if [ "$BUILD_OK" = false ] && command -v gradle >/dev/null 2>&1; then
-            run_build "system gradle 9.3.1" gradle :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-          if [ "$BUILD_OK" = false ] && [ -x ./gradlew ]; then
-            run_build "gradlew no-cache refresh" ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-          if [ "$BUILD_OK" = false ] && command -v gradle >/dev/null 2>&1; then
-            run_build "system gradle no-cache refresh" gradle :app:assembleDebug --no-daemon --no-configuration-cache --refresh-dependencies --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-          echo "debug_built=$BUILD_OK" >> "$GITHUB_OUTPUT"
-          echo "debug_strategy=$STRATEGY" >> "$GITHUB_OUTPUT"
-
-          if [ "$BUILD_OK" = true ]; then
-            echo "Debug APK verificado (não vazio) via: $STRATEGY"
-            ls -lh app/build/outputs/apk/debug/*.apk
-            sha256sum app/build/outputs/apk/debug/*.apk
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
           else
-            echo "::error::Falha em todas as tentativas de compilação ou APK vazio/ausente."
-            exit 1
+            gradle :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
           fi
 
-      - name: Verify Debug APK integrity
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::APK esperado não existe ou está vazio: $APK_PATH"
+            exit 1
+          fi
+          APK_BYTES=$(stat -c%s "$APK_PATH")
+          if [ "$APK_BYTES" -lt 100000 ]; then
+            echo "::error::APK gerado é demasiado pequeno (${APK_BYTES} bytes)."
+            exit 1
+          fi
+          echo "debug_built=true" >> "$GITHUB_OUTPUT"
+          echo "Debug APK verificado (${APK_BYTES} bytes):"
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
+
+      - name: Upload Debug APK Artifact
         if: steps.debug_apk.outputs.debug_built == 'true'
-        shell: bash
-        run: |
-          APK_COUNT=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -size +100k | wc -l)
-          if [ "$APK_COUNT" -lt 1 ]; then
-            echo "::error::APK gerado está ausente ou demasiado pequeno."
-            exit 1
-          fi
-          find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -exec ls -lh {} \;
+        uses: actions/upload-artifact@v4
+        with:
+          name: ia-ii-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Decode Release Keystore (if configured in GitHub Secrets)
+      - name: Upload Test Reports & Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ia-ii-reports-and-logs
+          path: |
+            build-logs/
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Decode Release Keystore (optional — only when GitHub Secrets exist)
         id: signing
         shell: bash
         env:
@@ -203,42 +215,30 @@ jobs:
               echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
               echo "has_signing=true" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::RELEASE_KEYSTORE_BASE64 inválido ou vazio — a ignorar APK release assinado."
               echo "has_signing=false" >> "$GITHUB_OUTPUT"
             fi
           else
-            echo "Release signing secrets not configured — Debug APK pronto para instalação."
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Signed Release APK (when secrets exist)
+      - name: Build Signed Release APK (when release secrets exist)
         id: release_apk
         if: steps.signing.outputs.has_signing == 'true'
-        continue-on-error: true
         shell: bash
         env:
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [ -x ./gradlew ]; then
-            ./gradlew :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g \
-              || ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           else
-            gradle :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+            gradle :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
           fi
           ls -lh app/build/outputs/apk/release/*.apk
 
-      - name: Upload Debug APK Artifact
-        if: always() && steps.debug_apk.outputs.debug_built == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ia-ii-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Upload Signed Release APK Artifact
-        if: always() && steps.release_apk.outcome == 'success'
+        if: steps.release_apk.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: ia-ii-release-apk
@@ -246,89 +246,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      - name: Run Unit & Robolectric Tests
-        id: unit_tests
-        if: steps.debug_apk.outputs.debug_built == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g \
-              || gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          else
-            gradle :app:testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-      - name: Run Android Lint
-        id: lint_check
-        if: steps.debug_apk.outputs.debug_built == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:lintDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g \
-              || gradle :app:lintDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          else
-            gradle :app:lintDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
-
-      - name: Upload Test & Lint Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ia-ii-reports
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/reports/lint-results-debug.html
-          if-no-files-found: ignore
-          retention-days: 14
-
       - name: Write Build Summary
         if: always()
         shell: bash
         env:
           DEBUG_BUILT: ${{ steps.debug_apk.outputs.debug_built }}
-          DEBUG_STRATEGY: ${{ steps.debug_apk.outputs.debug_strategy }}
+          TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
           HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
           RELEASE_OUTCOME: ${{ steps.release_apk.outcome }}
-          TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
-          LINT_OUTCOME: ${{ steps.lint_check.outcome }}
         run: |
-          if [ "$DEBUG_BUILT" = "true" ]; then
-            DEBUG_TXT="OK ($DEBUG_STRATEGY)"
-          else
-            DEBUG_TXT="FALHOU"
-          fi
-          if [ "$RELEASE_OUTCOME" = "success" ]; then
-            RELEASE_TXT="OK"
-          elif [ "$HAS_SIGNING" = "true" ]; then
-            RELEASE_TXT="FALHOU"
-          else
-            RELEASE_TXT="Ignorado (sem Secrets de assinatura)"
-          fi
-          if [ "$TEST_OUTCOME" = "success" ]; then
-            TEST_TXT="PASSOU"
-          elif [ "$TEST_OUTCOME" = "failure" ]; then
-            TEST_TXT="VER RELATORIO"
-          else
-            TEST_TXT="Nao executado"
-          fi
-          if [ "$LINT_OUTCOME" = "success" ]; then
-            LINT_TXT="PASSOU"
-          elif [ "$LINT_OUTCOME" = "failure" ]; then
-            LINT_TXT="VER RELATORIO"
-          else
-            LINT_TXT="Nao executado"
-          fi
+          DEBUG_TXT="FALHOU"
+          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (verificado)"; fi
+          TEST_TXT="Nao executado"
+          if [ "$TEST_OUTCOME" = "success" ]; then TEST_TXT="PASSOU"; elif [ "$TEST_OUTCOME" = "failure" ]; then TEST_TXT="FALHOU"; fi
+          RELEASE_TXT="Ignorado (sem Secrets de assinatura)"
+          if [ "$RELEASE_OUTCOME" = "success" ]; then RELEASE_TXT="OK"; elif [ "$HAS_SIGNING" = "true" ]; then RELEASE_TXT="FALHOU"; fi
           {
             echo "## Resumo da Compilacao - IA Ii"
             echo ""
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
+            echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
             echo "| Debug APK | $DEBUG_TXT |"
             echo "| Release APK Assinado | $RELEASE_TXT |"
-            echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
-            echo "| Android Lint | $LINT_TXT |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release

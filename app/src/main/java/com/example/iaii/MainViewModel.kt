@@ -154,6 +154,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
             container.executionCoordinator.cancelCurrent()
         } else {
             _engineFeedback.value = null
+            // Resposta visual imediata ao toque antes de iniciar o serviço de voz.
+            container.executionCoordinator.setListeningState(true)
             container.voiceRecognizerManager.startListening(
                 languageTag = settings.value.languageTag,
                 silenceTimeoutMs = settings.value.voiceSilenceTimeoutMs,
@@ -255,6 +257,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun refreshEngineCatalog(engineId: String) {
+        if (_testingEngineId.value == engineId) return
         viewModelScope.launch {
             _testingEngineId.value = engineId
             val result: EngineTestResult = container.aiOrchestrator.refreshCatalog(engineId)

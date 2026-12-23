@@ -57,6 +57,9 @@ class AppContainer(context: Context) {
         commandLogDao = database.commandLogDao(),
         errorLogDao = database.errorLogDao(),
         speechOutputManager = speechOutputManager,
+        onCommandLifecycleStarted = {
+            voiceRecognizerManager.notifyCommandStarted()
+        },
         onCommandLifecycleFinished = {
             voiceRecognizerManager.notifyCommandFinished()
         },
@@ -68,14 +71,21 @@ class AppContainer(context: Context) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     init {
-        // Evita eco do próprio assistente: pausa a escuta contínua durante a fala TTS
-        // e retoma automaticamente assim que termina de responder.
-        speechOutputManager.onSpeakingChanged = { speaking ->
+        // Evita eco do próprio assistente: pausa a escuta contínua durante a fala TTS,
+        // regista o texto falado para filtrar auto-reconhecimento e retoma ao concluir.
+        speechOutputManager.onSpeakingChanged = { speaking, utteranceText ->
             if (speaking) {
+                if (utteranceText.isNotBlank()) {
+                    voiceRecognizerManager.recordSpokenReply(utteranceText)
+                }
                 voiceRecognizerManager.pauseForSpeaking()
             } else {
-                voiceRecognizerManager.resumeAfterSpeaking(delayMs = 350L)
+                voiceRecognizerManager.resumeAfterSpeaking(delayMs = 550L)
             }
+        }
+        // Sem fallback silencioso: erros de voz natural externa aparecem claramente na UI.
+        speechOutputManager.onSpeechError = { err ->
+            executionCoordinator.setVoiceNotice(err)
         }
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {

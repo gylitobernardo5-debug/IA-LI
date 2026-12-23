@@ -312,12 +312,7 @@ class OpenAiCompatibleEngine(
     }
 
     private fun isLikelyTextGenerationModel(modelId: String): Boolean {
-        val lower = modelId.lowercase()
-        val blocked = listOf(
-            "whisper", "tts", "embed", "rerank", "dall-e", "stable-diffusion",
-            "flux", "guard", "moderation", "audio-only", "speech"
-        )
-        return blocked.none { lower.contains(it) }
+        return classifyModelCategory(modelId, supportsGeneration = true) == ModelCapabilityCategory.INTELLIGENCE
     }
 
     private fun classifyHttpStatus(code: Int, detail: String): ModelHealthStatus {

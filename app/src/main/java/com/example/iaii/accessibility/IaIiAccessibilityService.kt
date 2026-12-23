@@ -21,6 +21,9 @@ import kotlin.coroutines.resume
  */
 class IaIiAccessibilityService : AccessibilityService() {
 
+    @Volatile
+    private var lastContentParseMs: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -32,11 +35,20 @@ class IaIiAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg == packageName) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-        ) {
-            captureCurrentSnapshot()
+        val now = System.currentTimeMillis()
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastContentParseMs = now
+                captureCurrentSnapshot()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                // Evita saturar a thread principal (20-60 eventos/s) no Itel A50 / ARMv7.
+                if (now - lastContentParseMs >= CONTENT_EVENT_THROTTLE_MS) {
+                    lastContentParseMs = now
+                    captureCurrentSnapshot()
+                }
+            }
         }
     }
 
@@ -58,7 +70,10 @@ class IaIiAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return null
         val snapshot = ScreenNodeParser.parse(root)
         if (snapshot != null) {
-            _currentSnapshot.value = snapshot
+            val prev = _currentSnapshot.value
+            if (prev == null || prev.fingerprint != snapshot.fingerprint || prev.packageName != snapshot.packageName) {
+                _currentSnapshot.value = snapshot
+            }
         }
         return snapshot
     }
@@ -311,6 +326,8 @@ class IaIiAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val CONTENT_EVENT_THROTTLE_MS = 250L
+
         @Volatile
         var instance: IaIiAccessibilityService? = null
             private set

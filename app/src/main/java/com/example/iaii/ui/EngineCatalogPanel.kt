@@ -3,6 +3,8 @@ package com.example.iaii.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -20,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -28,13 +32,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.iaii.engines.ModelCapabilityCategory
 import com.example.iaii.engines.ModelCatalogItem
 import com.example.iaii.engines.ModelHealthStatus
 
 /**
- * Painel pesquisável com TODOS os modelos descobertos para um fornecedor,
- * mostrando estado individual real, latência e botões Testar / Selecionar.
+ * Painel pesquisável e paginado com TODOS os modelos descobertos para um fornecedor,
+ * separados claramente por categoria (Inteligência, Voz→Texto/STT, Texto→Voz/TTS, Outros).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EngineCatalogPanel(
     engineId: String,
@@ -46,16 +52,23 @@ fun EngineCatalogPanel(
 ) {
     var searchQuery by remember(engineId) { mutableStateOf("") }
     var showOnlyFunctional by remember(engineId) { mutableStateOf(false) }
+    var selectedCategory by remember(engineId) { mutableStateOf<ModelCapabilityCategory?>(null) }
 
+    val countsByCategory = remember(catalog) {
+        catalog.groupingBy { it.category }.eachCount()
+    }
     val functionalCount = remember(catalog) { catalog.count { it.status == ModelHealthStatus.FUNCTIONAL } }
-    val compatibleCount = remember(catalog) { catalog.count { it.supportsGeneration } }
+    val intelligenceCount = countsByCategory[ModelCapabilityCategory.INTELLIGENCE] ?: 0
+    val sttCount = countsByCategory[ModelCapabilityCategory.SPEECH_TO_TEXT] ?: 0
+    val ttsCount = countsByCategory[ModelCapabilityCategory.TEXT_TO_SPEECH] ?: 0
 
-    val filtered = remember(catalog, searchQuery, showOnlyFunctional) {
+    val filtered = remember(catalog, searchQuery, showOnlyFunctional, selectedCategory) {
         val q = searchQuery.trim().lowercase()
         catalog.filter { item ->
             val matchQuery = q.isEmpty() || item.modelId.lowercase().contains(q)
             val matchStatus = !showOnlyFunctional || item.status == ModelHealthStatus.FUNCTIONAL
-            matchQuery && matchStatus
+            val matchCategory = selectedCategory == null || item.category == selectedCategory
+            matchQuery && matchStatus && matchCategory
         }.sortedWith(
             compareBy<ModelCatalogItem> {
                 when (it.status) {
@@ -80,7 +93,7 @@ fun EngineCatalogPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Catálogo: ${catalog.size} modelos ($compatibleCount compatíveis · $functionalCount funcionais)",
+                text = "Catálogo: ${catalog.size} (${intelligenceCount} IA · $sttCount STT · $ttsCount TTS · $functionalCount funcionais)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
@@ -96,6 +109,30 @@ fun EngineCatalogPanel(
                     Text(
                         text = if (showOnlyFunctional) "Mostrar todos" else "Só funcionais",
                         style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+
+        // Separação clara por categoria: Inteligência / STT / TTS / Outros
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = selectedCategory == null,
+                onClick = { selectedCategory = null },
+                label = { Text("Todos (${catalog.size})", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.testTag("cat_all_$engineId")
+            )
+            ModelCapabilityCategory.entries.forEach { cat ->
+                val count = countsByCategory[cat] ?: 0
+                if (count > 0 || selectedCategory == cat) {
+                    FilterChip(
+                        selected = selectedCategory == cat,
+                        onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
+                        label = { Text("${cat.labelPt} ($count)", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("cat_${cat.name.lowercase()}_$engineId")
                     )
                 }
             }
@@ -119,12 +156,15 @@ fun EngineCatalogPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         } else {
-            // Renderização paginada sob procura simples para manter desempenho fluido mesmo em 300+ modelos.
-            var visibleLimit by remember(engineId, searchQuery, showOnlyFunctional) { mutableStateOf(25) }
+            // Paginação explícita para fluidez no Itel A50 (ARMv7) mesmo com 300+ modelos.
+            var visibleLimit by remember(engineId, searchQuery, showOnlyFunctional, selectedCategory) {
+                mutableIntStateOf(20)
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 filtered.take(visibleLimit).forEach { item ->
                     val isSelected = item.modelId == selectedModel
                     val isTestingThis = testingSingleModelKey == "$engineId::${item.modelId}"
+                    val isIntelligence = item.category == ModelCapabilityCategory.INTELLIGENCE
                     val statusColor = when (item.status) {
                         ModelHealthStatus.FUNCTIONAL -> MaterialTheme.colorScheme.primary
                         ModelHealthStatus.TESTING -> MaterialTheme.colorScheme.secondary
@@ -168,37 +208,41 @@ fun EngineCatalogPanel(
                                     color = statusColor
                                 )
                             }
-                            if (item.latencyMs > 0L || item.errorMessage.isNotBlank()) {
-                                Text(
-                                    text = buildString {
-                                        if (item.latencyMs > 0L) append("${item.latencyMs}ms")
-                                        if (item.latencyMs > 0L && item.errorMessage.isNotBlank()) append(" · ")
-                                        if (item.errorMessage.isNotBlank()) append(item.errorMessage.take(90))
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                text = buildString {
+                                    append(item.category.labelPt)
+                                    if (item.latencyMs > 0L) append(" · ${item.latencyMs}ms")
+                                    if (item.errorMessage.isNotBlank()) append(" · ${item.errorMessage.take(80)}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
                                     onClick = { onTestSingleModel(item.modelId) },
-                                    enabled = !isTestingThis,
+                                    enabled = !isTestingThis && isIntelligence,
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
                                         .testTag("probe_model_${engineId}_${item.modelId.take(20)}"),
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(if (isTestingThis) "A testar..." else "Testar")
+                                    Text(
+                                        when {
+                                            isTestingThis -> "A testar..."
+                                            !isIntelligence -> item.category.labelPt
+                                            else -> "Testar"
+                                        }
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = { onSelectModel(item.modelId) },
-                                    enabled = !isSelected,
+                                    enabled = !isSelected && isIntelligence,
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
@@ -213,7 +257,7 @@ fun EngineCatalogPanel(
                 }
                 if (filtered.size > visibleLimit) {
                     OutlinedButton(
-                        onClick = { visibleLimit += 50 },
+                        onClick = { visibleLimit += 30 },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)

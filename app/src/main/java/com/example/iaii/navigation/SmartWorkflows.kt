@@ -49,14 +49,14 @@ class SmartWorkflows(
         if (!launched) {
             return WorkflowOutcome(false, "Não foi possível abrir a Google Play Store neste dispositivo.")
         }
-        waitForPackage(service, PLAY_STORE_PACKAGE, timeoutMs = 4500L)
-        delay(600L)
+        waitForPackage(service, PLAY_STORE_PACKAGE, timeoutMs = 6500L)
+        delay(650L)
 
         // Passo 2: abrir o campo de pesquisa (tenta lupa, separador Pesquisa ou barra de pesquisa).
         onStatus("A procurar onde pesquisar na Play Store...")
         var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         var attempt = 0
-        while (!editableReady && attempt < 3 && currentCoroutineContext().isActive) {
+        while (!editableReady && attempt < 4 && currentCoroutineContext().isActive) {
             attempt++
             val clickedSearch = service.findAndClickSearch() ||
                 service.findAndClickWithFallback("Pesquisa") ||
@@ -65,7 +65,7 @@ class SmartWorkflows(
                 service.findAndClickWithFallback("Pesquisar apps e jogos") ||
                 service.findAndClickWithFallback("Search apps & games") ||
                 service.findAndClickWithFallback("Search apps")
-            delay(if (clickedSearch) 700L else 500L)
+            delay(if (clickedSearch) 750L else 550L)
             editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         }
         if (!editableReady) {
@@ -88,13 +88,13 @@ class SmartWorkflows(
             // Tenta carregar numa sugestão de autocompletar correspondente
             service.findAndClickWithFallback(cleanName)
         }
-        delay(1600L)
+        delay(1700L)
 
         // Passo 4: analisar resultados reais da pesquisa e abrir a aplicação certa.
         onStatus("A analisar os resultados da Play Store...")
         var resultSnap = service.captureCurrentSnapshot()
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
-            delay(1000L)
+            delay(1100L)
             resultSnap = service.captureCurrentSnapshot()
         }
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
@@ -167,27 +167,61 @@ class SmartWorkflows(
             return WorkflowOutcome(false, "Não foi possível carregar no botão Instalar de \"$cleanName\".")
         }
 
-        // Passo 7: verificar o estado após clicar (poll real até 6 segundos).
+        // Passo 7: acompanhar o progresso real até concluir, pedir intervenção ou atingir limite seguro.
         onStatus("A verificar início da transferência...")
         var verifiedStatus = InstallStatus.UNKNOWN
-        repeat(6) {
-            if (!currentCoroutineContext().isActive) return@repeat
-            delay(1000L)
+        var sawInProgress = false
+        var lastPercent = ""
+        val monitorStartMs = System.currentTimeMillis()
+        val maxMonitorMs = 90_000L
+        val maxUnknownWaitMs = 9_000L
+
+        while (currentCoroutineContext().isActive) {
+            delay(1500L)
             val snap = service.captureCurrentSnapshot()
             verifiedStatus = detectPlayStoreInstallStatus(snap)
-            if (verifiedStatus == InstallStatus.IN_PROGRESS || verifiedStatus == InstallStatus.INSTALLED) {
-                return@repeat
+            val elapsedMs = System.currentTimeMillis() - monitorStartMs
+
+            if (verifiedStatus == InstallStatus.INSTALLED) {
+                break
+            }
+
+            if (hasPlayStoreUserInterventionDialog(snap)) {
+                return WorkflowOutcome(
+                    true,
+                    "Carreguei em Instalar para \"$cleanName\", mas a Play Store pediu confirmação ou autenticação no ecrã."
+                )
+            }
+
+            if (verifiedStatus == InstallStatus.IN_PROGRESS) {
+                sawInProgress = true
+                val pct = extractDownloadProgress(snap)
+                if (pct.isNotBlank() && pct != lastPercent) {
+                    lastPercent = pct
+                    onStatus("A transferir/instalar \"$cleanName\" ($pct)...")
+                } else if (pct.isBlank()) {
+                    onStatus("A transferir/instalar \"$cleanName\"...")
+                }
+                if (elapsedMs >= maxMonitorMs) break
+            } else if (!sawInProgress && elapsedMs >= maxUnknownWaitMs) {
+                break
+            } else if (sawInProgress && elapsedMs >= maxMonitorMs) {
+                break
             }
         }
 
         return when (verifiedStatus) {
             InstallStatus.INSTALLED -> WorkflowOutcome(
                 true,
-                "\"$cleanName\" foi instalada e está pronta a abrir."
+                "\"$cleanName\" foi instalada e está pronta a abrir. Estou pronto para o próximo comando."
             )
             InstallStatus.IN_PROGRESS -> WorkflowOutcome(
                 true,
-                "Instalação de \"$cleanName\" iniciada na Play Store (a transferir/instalar)."
+                if (lastPercent.isNotBlank()) {
+                    "\"$cleanName\" continua a transferir ($lastPercent). Estou pronto para o próximo comando."
+                } else {
+                    "Instalação de \"$cleanName\" em curso na Play Store. Estou pronto para o próximo comando."
+                }
             )
             InstallStatus.UNKNOWN -> WorkflowOutcome(
                 true,
@@ -224,21 +258,21 @@ class SmartWorkflows(
         if (!launched) {
             return WorkflowOutcome(false, "Não foi possível abrir $cleanApp.")
         }
-        waitForPackage(service, resolvedPkg, timeoutMs = 4500L)
+        waitForPackage(service, resolvedPkg, timeoutMs = 6500L)
         delay(700L)
 
         // Tenta localizar e abrir o ícone ou barra de pesquisa (suporta lupa sem texto).
         onStatus("A localizar a pesquisa em $cleanApp...")
         var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         var searchTries = 0
-        while (!editableReady && searchTries < 3 && currentCoroutineContext().isActive) {
+        while (!editableReady && searchTries < 4 && currentCoroutineContext().isActive) {
             searchTries++
             val clicked = service.findAndClickSearch() ||
                 service.findAndClickWithFallback("Pesquisar") ||
                 service.findAndClickWithFallback("Pesquisa") ||
                 service.findAndClickWithFallback("Search") ||
                 service.findAndClickWithFallback("Procurar")
-            delay(if (clicked) 750L else 500L)
+            delay(if (clicked) 750L else 550L)
             editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         }
 
@@ -508,7 +542,8 @@ class SmartWorkflows(
         }
 
         /**
-         * Escolhe o melhor resultado na Play Store com base na correspondência de texto.
+         * Escolhe o primeiro resultado que corresponde de facto ao nome solicitado.
+         * Exige correspondência real dos tokens para nunca instalar uma aplicação diferente.
          */
         fun findBestPlayStoreMatch(snapshot: ScreenSnapshot, requestedName: String): ScreenElement? {
             val queryNorm = ScreenElement.normalizeToken(requestedName)
@@ -518,29 +553,65 @@ class SmartWorkflows(
             return snapshot.elements
                 .filter { el ->
                     val label = el.displayLabel
+                    val labelNorm = ScreenElement.normalizeToken(label)
                     el.isClickable &&
                         !el.isEditable &&
                         !el.isSearchControl &&
                         !el.isInstallButton &&
+                        !labelNorm.startsWith("patrocinado") &&
+                        !labelNorm.startsWith("sponsored") &&
                         label.length >= 2 &&
-                        label.length <= 90
+                        label.length <= 100
                 }
                 .mapNotNull { el ->
                     val labelNorm = ScreenElement.normalizeToken(el.displayLabel)
                     val score = when {
                         labelNorm == queryNorm -> 100
-                        labelNorm.startsWith(queryNorm) -> 85
-                        labelNorm.contains(queryNorm) -> 70
-                        queryTokens.isNotEmpty() -> {
-                            val hits = queryTokens.count { labelNorm.contains(it) }
-                            if (hits == 0) 0 else (hits * 50) / queryTokens.size
-                        }
+                        labelNorm.startsWith(queryNorm) -> 90
+                        labelNorm.contains(queryNorm) -> 80
+                        queryTokens.size >= 2 && queryTokens.all { labelNorm.contains(it) } -> 75
+                        queryTokens.size == 1 && labelNorm.split(Regex("\\s+")).contains(queryTokens[0]) -> 70
                         else -> 0
                     }
-                    if (score > 0) el to score else null
+                    if (score >= 70) el to score else null
                 }
-                .maxByOrNull { it.second }
+                .sortedWith(compareByDescending<Pair<ScreenElement, Int>> { it.second }.thenBy { it.first.bounds.top })
+                .firstOrNull()
                 ?.first
+        }
+
+        private val percentRegex = Regex("""\b(\d{1,3})\s*%""")
+
+        fun extractDownloadProgress(snapshot: ScreenSnapshot?): String {
+            if (snapshot == null) return ""
+            for (el in snapshot.elements) {
+                val combined = "${el.text} ${el.contentDescription} ${el.stateDescription}"
+                val m = percentRegex.find(combined)
+                if (m != null) {
+                    val value = m.groupValues[1].toIntOrNull()
+                    if (value != null && value in 0..100) return "$value%"
+                }
+            }
+            return ""
+        }
+
+        fun hasPlayStoreUserInterventionDialog(snapshot: ScreenSnapshot?): Boolean {
+            if (snapshot == null || !snapshot.isDialog) return false
+            val bag = snapshot.elements.joinToString(" ") {
+                ScreenElement.normalizeToken("${it.text} ${it.contentDescription}")
+            }
+            return bag.contains("iniciar sessao") ||
+                bag.contains("sign in") ||
+                bag.contains("palavra passe") ||
+                bag.contains("password") ||
+                bag.contains("espaco insuficiente") ||
+                bag.contains("not enough space") ||
+                bag.contains("metodo de pagamento") ||
+                bag.contains("payment method") ||
+                bag.contains("dados moveis") ||
+                bag.contains("mobile data") ||
+                bag.contains("wifi") ||
+                bag.contains("wi fi")
         }
 
         private fun isSameAppScreen(snapshot: ScreenSnapshot?, appName: String): Boolean {

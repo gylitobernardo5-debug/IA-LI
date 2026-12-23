@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+import kotlinx.coroutines.withContext
+
 data class AssistantSnapshotUi(
     val state: AssistantState = AssistantState.READY,
     val statusMessage: String = "Pronto para receber comandos por voz ou texto.",
@@ -55,6 +57,7 @@ class ExecutionCoordinator(
     private val commandLogDao: CommandLogDao,
     private val errorLogDao: ErrorLogDao,
     private val speechOutputManager: SpeechOutputManager? = null,
+    private val onCommandLifecycleStarted: (() -> Unit)? = null,
     private val onCommandLifecycleFinished: (() -> Unit)? = null,
     private val onStopListeningRequested: (() -> Unit)? = null
 ) {
@@ -241,6 +244,13 @@ class ExecutionCoordinator(
         )
     }
 
+    fun setVoiceNotice(message: String) {
+        _uiState.value = _uiState.value.copy(
+            activeNotice = message,
+            statusMessage = message
+        )
+    }
+
     private fun processNextInQueue() {
         val next = commandQueue.pollNext() ?: run {
             commandQueue.setState(AssistantState.READY)
@@ -263,6 +273,9 @@ class ExecutionCoordinator(
             try {
                 // 1) COMPREENSÃO NATURAL DIRETA: workflows multi-passo completos (não dependem só do LLM).
                 val directIntent = IntentUnderstanding.understand(next.text)
+                if (directIntent !is ResolvedIntent.ContinuousVideo) {
+                    onCommandLifecycleStarted?.invoke()
+                }
                 val directPlan = IntentUnderstanding.toActionPlan(directIntent)
                 if (directPlan != null) {
                     applyPlanAndRun(directPlan, fallbackUsed = false)
@@ -292,14 +305,17 @@ class ExecutionCoordinator(
             queuedCount = commandQueue.size()
         )
 
-        val accessibility = IaIiAccessibilityService.instance
-        val rawSnapshot = accessibility?.captureCurrentSnapshot()
-        val sanitizedSnapshot = rawSnapshot?.let { PrivacySanitizer.sanitizeSnapshot(it) }
-        val screenSummary = sanitizedSnapshot?.toCompactTextSummary()
+        val (screenSummary, relevantApps) = withContext(Dispatchers.Default) {
+            val accessibility = IaIiAccessibilityService.instance
+            val rawSnapshot = accessibility?.captureCurrentSnapshot()
+            val sanitizedSnapshot = rawSnapshot?.let { PrivacySanitizer.sanitizeSnapshot(it) }
+            val summary = sanitizedSnapshot?.toCompactTextSummary()
 
-        val allApps = appDiscoveryManager.getAllApps()
-        val relevantApps = AppFuzzyMatcher.findRelevantCandidates(currentCommandText, allApps, limit = 6)
-            .map { it.app }
+            val allApps = appDiscoveryManager.getAllApps()
+            val apps = AppFuzzyMatcher.findRelevantCandidates(currentCommandText, allApps, limit = 6)
+                .map { it.app }
+            summary to apps
+        }
 
         if (currentAutonomousStep == 1) {
             recordHistory("user", currentCommandText)
@@ -343,7 +359,13 @@ class ExecutionCoordinator(
             }
         )
 
-        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1) {
+        // Evita pedidos TTS duplicados: workflows multi-passo já falam o resultado final verificado.
+        val isWorkflowThatSpeaksResult = plan.actions.any {
+            it.action == ActionType.PLAYSTORE_INSTALL ||
+                it.action == ActionType.SEARCH_IN_APP ||
+                it.action == ActionType.LIKE_VISIBLE_POSTS
+        }
+        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1 && !isWorkflowThatSpeaksResult) {
             speechOutputManager?.speak(replyText)
         }
 

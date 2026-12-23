@@ -90,7 +90,7 @@ fun VoiceEngineSection(
     SectionCard {
         SectionHeader(
             title = "MOTORES DE VOZ (Opcional)",
-            subtitle = "Voz natural real via ElevenLabs, OpenAI ou endpoint compatível HTTPS. Chaves protegidas em AES-256."
+            subtitle = "Voz natural real via ElevenLabs, OpenAI ou endpoint HTTPS. Se o motor externo falhar, mostra o erro real (sem fallback silencioso). Chaves em AES-256."
         )
 
         Row(

@@ -9,17 +9,21 @@ import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.storage.SecureKeyRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
 /**
  * Gestor de resposta falada da IA Ii:
- * - Quando um motor TTS externo (ElevenLabs / OpenAI / Personalizado) está ativo e
- *   configurado com API Key encriptada, sintetiza áudio MP3 natural real via HTTPS.
- * - Caso contrário (ou se falhar a rede), usa automaticamente TextToSpeech nativo Android.
- * - Notifica início/fim da fala via onSpeakingChanged para pausar e retomar a voz contínua.
+ * - Quando um motor TTS externo (ElevenLabs / OpenAI / Personalizado) está ativo:
+ *   sintetiza áudio MP3 natural real via HTTPS e REPRODUZ com MediaPlayer.prepareAsync()
+ *   sem NUNCA cair silenciosamente na voz robótica padrão do Android!
+ *   Qualquer erro (chave inválida, quota, voz em falta, rede) é comunicado via onSpeechError.
+ * - O motor nativo Android só é usado quando explicitamente selecionado/desativado o externo,
+ *   sendo inicializado de forma preguiçosa (lazy) para arranque rápido no Itel A50.
  */
 class SpeechOutputManager(
     context: Context,
@@ -29,15 +33,30 @@ class SpeechOutputManager(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var tts: TextToSpeech? = null
+    private var ttsInitializing: Boolean = false
     private var ready: Boolean = false
+    private var pendingNativeUtterance: String? = null
     private var mediaPlayer: MediaPlayer? = null
     private var currentAudioFile: File? = null
+    private var speakJob: Job? = null
 
     @Volatile
-    var onSpeakingChanged: ((Boolean) -> Unit)? = null
+    var onSpeakingChanged: ((Boolean, String) -> Unit)? = null
 
-    init {
+    @Volatile
+    var onSpeechError: ((String) -> Unit)? = null
+
+    private fun ensureNativeTtsInitialized(onReady: (() -> Unit)? = null) {
+        if (ready && tts != null) {
+            onReady?.invoke()
+            return
+        }
+        if (ttsInitializing) {
+            return
+        }
+        ttsInitializing = true
         tts = TextToSpeech(appContext) { status ->
+            ttsInitializing = false
             if (status == TextToSpeech.SUCCESS) {
                 val engine = tts ?: return@TextToSpeech
                 val candidates = listOf(
@@ -56,22 +75,35 @@ class SpeechOutputManager(
                 }
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(true)
+                        onSpeakingChanged?.invoke(true, pendingNativeUtterance.orEmpty())
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(false)
+                        onSpeakingChanged?.invoke(false, "")
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        onSpeakingChanged?.invoke(false)
+                        onSpeakingChanged?.invoke(false, "")
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        onSpeakingChanged?.invoke(false)
+                        onSpeakingChanged?.invoke(false, "")
                     }
                 })
+                if (ready) {
+                    val queued = pendingNativeUtterance
+                    if (!queued.isNullOrBlank()) {
+                        pendingNativeUtterance = null
+                        speakNativeInternal(queued)
+                    } else {
+                        onReady?.invoke()
+                    }
+                } else {
+                    onSpeakingChanged?.invoke(false, "")
+                }
+            } else {
+                onSpeakingChanged?.invoke(false, "")
             }
         }
     }
@@ -82,18 +114,25 @@ class SpeechOutputManager(
 
         val settings = preferencesRepository?.settings?.value
         val preset = settings?.let { VoiceProviderPreset.fromId(it.voiceEngineProvider) }
-        val apiKey = secureKeyRepository?.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT).orEmpty()
-
-        val shouldUseExternal = settings != null &&
+        val externalConfigured = settings != null &&
             settings.voiceEngineEnabled &&
             preset != null &&
-            preset.supportsExternalTts &&
-            apiKey.isNotBlank()
+            preset.supportsExternalTts
 
-        if (shouldUseExternal) {
-            scope.launch {
-                stop()
-                onSpeakingChanged?.invoke(true)
+        if (externalConfigured) {
+            speakJob?.cancel()
+            stopAudioOnly()
+            speakJob = scope.launch {
+                val apiKey = withContext(Dispatchers.IO) {
+                    secureKeyRepository?.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT).orEmpty()
+                }
+                if (apiKey.isBlank()) {
+                    val err = "Voz externa (${preset.displayName}) sem API Key configurada. Adicione a chave nas Definições."
+                    onSpeechError?.invoke(err)
+                    onSpeakingChanged?.invoke(false, "")
+                    return@launch
+                }
+                onSpeakingChanged?.invoke(true, clean)
                 val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.mp3")
                 when (
                     val res = VoiceApiTester.synthesizeSpeech(
@@ -106,15 +145,22 @@ class SpeechOutputManager(
                         outputFile = outFile
                     )
                 ) {
-                    is VoiceSynthesisResult.AudioFile -> playMp3(res.file)
+                    is VoiceSynthesisResult.AudioFile -> playMp3Async(res.file, clean)
                     is VoiceSynthesisResult.Error -> {
-                        outFile.delete()
-                        speakNativeFallback(clean)
+                        withContext(Dispatchers.IO) { outFile.delete() }
+                        // Sem fallback silencioso: reporta erro real ao utilizador!
+                        onSpeechError?.invoke("Erro na voz natural (${preset.displayName}): ${res.message}")
+                        onSpeakingChanged?.invoke(false, "")
                     }
                 }
             }
         } else {
-            speakNativeFallback(clean)
+            if (settings != null && settings.voiceEngineEnabled && preset == VoiceProviderPreset.GROQ) {
+                onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione ElevenLabs, OpenAI ou Android Nativo.")
+                onSpeakingChanged?.invoke(false, "")
+                return
+            }
+            speakNativeInternal(clean)
         }
     }
 
@@ -131,9 +177,17 @@ class SpeechOutputManager(
     ): String {
         stop()
         if (!preset.supportsExternalTts) {
-            speakNativeFallback(sampleText)
-            return "A reproduzir amostra com voz nativa Android."
+            return if (preset == VoiceProviderPreset.ANDROID_NATIVE) {
+                speakNativeInternal(sampleText)
+                "A reproduzir amostra com voz nativa Android."
+            } else {
+                "Este fornecedor (${preset.displayName}) não suporta síntese de voz (TTS) direta."
+            }
         }
+        if (apiKey.isBlank()) {
+            return "Introduza a API Key de ${preset.displayName} antes de testar a voz."
+        }
+        onSpeakingChanged?.invoke(true, sampleText)
         val outFile = File(appContext.cacheDir, "iaii_preview_${System.currentTimeMillis()}.mp3")
         return when (
             val res = VoiceApiTester.synthesizeSpeech(
@@ -147,17 +201,18 @@ class SpeechOutputManager(
             )
         ) {
             is VoiceSynthesisResult.AudioFile -> {
-                playMp3(res.file)
+                playMp3Async(res.file, sampleText)
                 "A reproduzir voz natural (${preset.displayName})."
             }
             is VoiceSynthesisResult.Error -> {
-                outFile.delete()
+                withContext(Dispatchers.IO) { outFile.delete() }
+                onSpeakingChanged?.invoke(false, "")
                 res.message
             }
         }
     }
 
-    private fun playMp3(file: File) {
+    private fun playMp3Async(file: File, utteranceText: String) {
         try {
             currentAudioFile = file
             val player = MediaPlayer().apply {
@@ -168,57 +223,95 @@ class SpeechOutputManager(
                         .build()
                 )
                 setDataSource(file.absolutePath)
+                setOnPreparedListener { mp ->
+                    try {
+                        onSpeakingChanged?.invoke(true, utteranceText)
+                        mp.start()
+                    } catch (_: Exception) {
+                        releasePlayer()
+                        onSpeakingChanged?.invoke(false, "")
+                    }
+                }
                 setOnCompletionListener {
                     releasePlayer()
-                    onSpeakingChanged?.invoke(false)
+                    onSpeakingChanged?.invoke(false, "")
                 }
                 setOnErrorListener { _, _, _ ->
                     releasePlayer()
-                    onSpeakingChanged?.invoke(false)
+                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz natural.")
+                    onSpeakingChanged?.invoke(false, "")
                     true
                 }
-                prepare()
-                start()
+                prepareAsync()
             }
             mediaPlayer = player
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             releasePlayer()
-            onSpeakingChanged?.invoke(false)
+            onSpeechError?.invoke("Erro no leitor de voz: ${e.localizedMessage ?: "formato inválido"}")
+            onSpeakingChanged?.invoke(false, "")
         }
     }
 
-    private fun speakNativeFallback(message: String) {
-        if (!ready || message.isBlank()) {
-            onSpeakingChanged?.invoke(false)
+    private fun speakNativeInternal(message: String) {
+        if (message.isBlank()) {
+            onSpeakingChanged?.invoke(false, "")
             return
         }
-        onSpeakingChanged?.invoke(true)
+        if (!ready || tts == null) {
+            pendingNativeUtterance = message
+            ensureNativeTtsInitialized()
+            return
+        }
+        pendingNativeUtterance = message
+        onSpeakingChanged?.invoke(true, message)
         tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "iaii_tts_${System.currentTimeMillis()}")
     }
 
     fun stop() {
+        speakJob?.cancel()
+        speakJob = null
+        stopAudioOnly()
+    }
+
+    private fun stopAudioOnly() {
+        pendingNativeUtterance = null
         releasePlayer()
-        tts?.stop()
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
     }
 
     private fun releasePlayer() {
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
+        val player = mediaPlayer
         mediaPlayer = null
-        currentAudioFile?.delete()
+        val fileToDelete = currentAudioFile
         currentAudioFile = null
+        if (player != null) {
+            try {
+                player.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                player.release()
+            } catch (_: Exception) {
+            }
+        }
+        if (fileToDelete != null) {
+            scope.launch(Dispatchers.IO) {
+                fileToDelete.delete()
+            }
+        }
     }
 
     fun shutdown() {
+        speakJob?.cancel()
         releasePlayer()
-        tts?.stop()
-        tts?.shutdown()
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
         tts = null
         ready = false
     }

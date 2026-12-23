@@ -54,10 +54,55 @@ enum class ModelHealthStatus(val labelPt: String) {
     INCOMPATIBLE("MODELO INCOMPATÍVEL")
 }
 
+enum class ModelCapabilityCategory(val labelPt: String) {
+    INTELLIGENCE("Inteligência"),
+    SPEECH_TO_TEXT("Voz→Texto (STT)"),
+    TEXT_TO_SPEECH("Texto→Voz (TTS)"),
+    OTHER("Outros")
+}
+
+fun classifyModelCategory(modelId: String, supportsGeneration: Boolean = true): ModelCapabilityCategory {
+    val lower = modelId.lowercase()
+    return when {
+        lower.contains("whisper") ||
+            lower.contains("transcrib") ||
+            lower.contains("speech-to-text") ||
+            lower.contains("distil-whisper") ||
+            Regex("""\bstt\b""").containsMatchIn(lower) ||
+            lower.contains("asr") -> ModelCapabilityCategory.SPEECH_TO_TEXT
+
+        lower.contains("tts") ||
+            lower.contains("text-to-speech") ||
+            lower.contains("playai") ||
+            lower.contains("orpheus") ||
+            lower.contains("kokoro") ||
+            lower.contains("eleven") ||
+            lower.contains("speech-synthesis") ||
+            lower.contains("voice") -> ModelCapabilityCategory.TEXT_TO_SPEECH
+
+        !supportsGeneration ||
+            lower.contains("embed") ||
+            lower.contains("rerank") ||
+            lower.contains("dall-e") ||
+            lower.contains("imagen") ||
+            lower.contains("stable-diffusion") ||
+            lower.contains("flux") ||
+            lower.contains("moderation") ||
+            lower.contains("guard") ||
+            lower.contains("bge-") ||
+            lower.contains("aqa") -> ModelCapabilityCategory.OTHER
+
+        else -> ModelCapabilityCategory.INTELLIGENCE
+    }
+}
+
 data class DiscoveredModel(
     val modelId: String,
     val supportsGeneration: Boolean = true
-)
+) {
+    val category: ModelCapabilityCategory
+        get() = classifyModelCategory(modelId, supportsGeneration)
+}
 
 data class ModelCatalogItem(
     val engineId: String,
@@ -68,7 +113,10 @@ data class ModelCatalogItem(
     val lastTestedMs: Long = 0L,
     val supportsGeneration: Boolean = true,
     val cooldownUntilMs: Long = 0L
-)
+) {
+    val category: ModelCapabilityCategory
+        get() = classifyModelCategory(modelId, supportsGeneration)
+}
 
 data class ModelProbeResult(
     val engineId: String,

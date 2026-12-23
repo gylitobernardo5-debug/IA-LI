@@ -14,11 +14,15 @@ import com.example.iaii.execution.PlannedAction
 import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.ResolvedIntent
 import com.example.iaii.navigation.SmartWorkflows
+import com.example.iaii.engines.ModelCapabilityCategory
+import com.example.iaii.engines.classifyModelCategory
 import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceProviderPreset
+import com.example.iaii.voice.VoiceRecognizerManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -191,6 +195,106 @@ class AutonomousAndVoiceTest {
         val reloadedAgain = PreferencesRepository(context)
         assertTrue(reloadedAgain.settings.value.continuousVoiceMode)
         assertEquals("v_real_123", reloadedAgain.settings.value.voiceEngineVoiceId)
+    }
+
+    @Test
+    fun `model classifier separates intelligence, STT, TTS and other accurately`() {
+        assertEquals(ModelCapabilityCategory.INTELLIGENCE, classifyModelCategory("llama-3.3-70b-versatile", true))
+        assertEquals(ModelCapabilityCategory.INTELLIGENCE, classifyModelCategory("gemini-2.5-flash", true))
+        assertEquals(ModelCapabilityCategory.SPEECH_TO_TEXT, classifyModelCategory("whisper-large-v3-turbo", true))
+        assertEquals(ModelCapabilityCategory.SPEECH_TO_TEXT, classifyModelCategory("distil-whisper-large-v3-en", true))
+        assertEquals(ModelCapabilityCategory.TEXT_TO_SPEECH, classifyModelCategory("tts-1-hd", true))
+        assertEquals(ModelCapabilityCategory.TEXT_TO_SPEECH, classifyModelCategory("playai-tts", true))
+        assertEquals(ModelCapabilityCategory.TEXT_TO_SPEECH, classifyModelCategory("eleven_multilingual_v2", true))
+        assertEquals(ModelCapabilityCategory.OTHER, classifyModelCategory("text-embedding-3-small", false))
+        assertEquals(ModelCapabilityCategory.OTHER, classifyModelCategory("dall-e-3", true))
+    }
+
+    @Test
+    fun `play store matcher skips sponsored ads, refuses unrelated apps, and picks requested app`() {
+        val snap = snapshotOf(
+            packageName = "com.android.vending",
+            element(id = 1, text = "Patrocinado · Mini Militia Clone"),
+            element(id = 2, text = "Free Shooter Battle"),
+            element(id = 3, text = "Mini Militia - War.io")
+        )
+        val match = SmartWorkflows.findBestPlayStoreMatch(snap, "Mini Militia")
+        assertEquals("Mini Militia - War.io", match?.text)
+
+        val unrelated = snapshotOf(
+            packageName = "com.android.vending",
+            element(id = 1, text = "Free Shooter Battle"),
+            element(id = 2, text = "Call of Action")
+        )
+        assertNull(SmartWorkflows.findBestPlayStoreMatch(unrelated, "Mini Militia"))
+    }
+
+    @Test
+    fun `play store extracts download percentage and detects user intervention dialogs`() {
+        val progressSnap = snapshotOf(
+            packageName = "com.android.vending",
+            element(id = 1, text = "A transferir... 47%"),
+            element(id = 2, text = "Cancelar")
+        )
+        assertEquals("47%", SmartWorkflows.extractDownloadProgress(progressSnap))
+
+        val dialogSnap = ScreenSnapshot(
+            packageName = "com.android.vending",
+            windowTitle = "Play Store",
+            isDialog = true,
+            elements = listOf(element(id = 1, text = "Iniciar sessão para transferir")),
+            tabs = emptyList(),
+            canScrollUp = false,
+            canScrollDown = false,
+            canScrollLeft = false,
+            canScrollRight = false,
+            fingerprint = "fp_dialog",
+            capturedAtMs = 1L
+        )
+        assertTrue(SmartWorkflows.hasPlayStoreUserInterventionDialog(dialogSnap))
+    }
+
+    @Test
+    fun `voice echo guard filters own TTS reply without blocking stop or new commands`() {
+        val lastReplyNorm = VoiceRecognizerManager.normalizeForEcho(
+            "Pesquisa por Leviano apresentada em YouTube. Estou pronto para o próximo comando."
+        )
+        val now = 20_000L
+        assertTrue(
+            VoiceRecognizerManager.isLikelyEchoOfReply(
+                transcript = "Estou pronto para o próximo comando",
+                lastReplyNormalized = lastReplyNorm,
+                lastReplyAtMs = now - 2_000L,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            VoiceRecognizerManager.isLikelyEchoOfReply(
+                transcript = "PARAR",
+                lastReplyNormalized = lastReplyNorm,
+                lastReplyAtMs = now - 1_000L,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            VoiceRecognizerManager.isLikelyEchoOfReply(
+                transcript = "Vai à Play Store procura Mini Militia e baixa",
+                lastReplyNormalized = lastReplyNorm,
+                lastReplyAtMs = now - 1_000L,
+                nowMs = now
+            )
+        )
+    }
+
+    @Test
+    fun `intent understanding supports download synonyms without requiring install word`() {
+        val a = IntentUnderstanding.understand("Vai à Play Store, procura Mini Militia e baixa.")
+        assertTrue("Expected PlayStoreInstall but got $a", a is ResolvedIntent.PlayStoreInstall)
+        assertEquals("Mini Militia", (a as ResolvedIntent.PlayStoreInstall).appName)
+
+        val b = IntentUnderstanding.understand("Descarrega Mini Militia na Google Play")
+        assertTrue("Expected PlayStoreInstall but got $b", b is ResolvedIntent.PlayStoreInstall)
+        assertEquals("Mini Militia", (b as ResolvedIntent.PlayStoreInstall).appName)
     }
 
     private fun element(
