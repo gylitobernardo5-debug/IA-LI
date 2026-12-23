@@ -15,7 +15,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-build-${{ github.ref }}
@@ -42,17 +42,38 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Configure Android SDK, licenses, platforms & build-tools
+      - name: Detect or install Android SDK & accept licenses safely
+        id: android_sdk
         shell: bash
         run: |
           set -euo pipefail
-          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          SDK_DIR=""
+          for dir in \
+            "${ANDROID_SDK_ROOT:-}" \
+            "${ANDROID_HOME:-}" \
+            "/usr/local/lib/android/sdk" \
+            "$HOME/Android/Sdk" \
+            "/opt/android/sdk"; do
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+              SDK_DIR="$dir"
+              break
+            fi
+          done
+
+          if [ -z "$SDK_DIR" ]; then
+            SDK_DIR="$HOME/Android/Sdk"
+            mkdir -p "$SDK_DIR"
+          fi
+
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
 
+          # Pré-aceitar licenças oficiais do Android SDK (evita SIGPIPE com yes | sdkmanager sob pipefail)
+          mkdir -p "$SDK_DIR/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
+
+          # Localizar sdkmanager se já existir no runner (ubuntu-latest já inclui o SDK)
           SDKMANAGER=""
           for candidate in \
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
@@ -64,23 +85,37 @@ jobs:
             fi
           done
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager não encontrado no ambiente."
-            exit 1
+          if [ -n "$SDKMANAGER" ]; then
+            echo "sdkmanager encontrado em: $SDKMANAGER"
+            set +e
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" >/dev/null 2>&1
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=3 "platforms;android-37.0" || \
+              echo "::warning::platforms;android-37.0 não instalado antecipadamente; o AGP tentará obter automaticamente."
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;37.0.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "build-tools;37.0.0" || \
+              echo "::warning::build-tools;37.0.0 não instalado antecipadamente; o AGP tentará obter automaticamente."
+            set -o pipefail
+            set -e
+          else
+            echo "::warning::sdkmanager não encontrado; o AGP usará o SDK em $SDK_DIR e fará download automático se necessário."
           fi
 
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
-          echo "Installed SDK components:"
-          ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+          echo "SDK_DIR=$SDK_DIR"
+          ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools" 2>/dev/null || true
 
-      - name: Setup Gradle with cache
+      - name: Setup Gradle 9.3.1 with cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: Validate project config, .env, debug.keystore & Gradle Wrapper
+      - name: Prepare .env, debug.keystore & validate Gradle runner
+        id: gradle_prep
         shell: bash
         run: |
           set -euo pipefail
@@ -96,12 +131,12 @@ jobs:
 
           # Garantir debug.keystore válido (sem modificar signingConfigs do projeto)
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            echo "Decoding debug.keystore from debug.keystore.base64..."
+            echo "A descodificar debug.keystore de debug.keystore.base64..."
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
           fi
 
           if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-            echo "Generating clean standard debug.keystore..."
+            echo "A gerar debug.keystore padrão..."
             rm -f debug.keystore
             keytool -genkeypair -noprompt \
               -keystore debug.keystore \
@@ -114,56 +149,37 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # Validar ficheiros essenciais do projeto e permissões do gradlew
+          # Validar ficheiros obrigatórios do projeto
           test -f settings.gradle.kts
           test -f build.gradle.kts
           test -f app/build.gradle.kts
           test -f app/src/main/AndroidManifest.xml
 
-          if [ -f ./gradlew ]; then
+          # Escolher executável Gradle: gradlew se funcionar, senão gradle 9.3.1 do setup-gradle
+          GRADLE_CMD="gradle"
+          if [ -f ./gradlew ] && [ -s gradle/wrapper/gradle-wrapper.jar ]; then
             sed -i 's/\r$//' ./gradlew
             chmod +x ./gradlew
-            ./gradlew --version
+            if ./gradlew --version >/dev/null 2>&1; then
+              GRADLE_CMD="./gradlew"
+            else
+              echo "::warning::gradlew falhou ao arrancar — a usar Gradle 9.3.1 instalado pelo runner."
+            fi
           else
-            echo "gradlew ausente — a validar Gradle instalado pelo setup-gradle."
-            gradle --version
+            echo "::warning::gradlew ou gradle-wrapper.jar ausente — a usar Gradle 9.3.1 instalado pelo runner."
           fi
 
-      - name: Resolve dependencies & verify Gradle configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build-logs
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:dependencies --configuration debugCompileClasspath --no-daemon -Dorg.gradle.jvmargs=-Xmx3g > build-logs/dependencies.txt 2>&1
-          else
-            gradle :app:dependencies --configuration debugCompileClasspath --no-daemon -Dorg.gradle.jvmargs=-Xmx3g > build-logs/dependencies.txt 2>&1
-          fi
-          echo "Dependências debug resolvidas com sucesso."
+          echo "GRADLE_CMD=$GRADLE_CMD" >> "$GITHUB_ENV"
+          echo "Executável selecionado: $GRADLE_CMD"
+          "$GRADLE_CMD" --version
 
-      - name: Run Unit & Robolectric Tests
-        id: unit_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build-logs
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
-          else
-            gradle :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
-          fi
-
-      - name: Build Debug APK (strict — no hidden errors)
+      - name: Build Debug APK (strict — real errors fail build)
         id: debug_apk
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build-logs
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
-          else
-            gradle :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
-          fi
+          "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
 
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
@@ -176,6 +192,7 @@ jobs:
             exit 1
           fi
           echo "debug_built=true" >> "$GITHUB_OUTPUT"
+          echo "apk_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
           echo "Debug APK verificado (${APK_BYTES} bytes):"
           ls -lh "$APK_PATH"
           sha256sum "$APK_PATH"
@@ -188,6 +205,14 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Run Unit & Robolectric Tests (strict — real failures surfaced)
+        id: unit_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
 
       - name: Upload Test Reports & Build Logs
         if: always()
@@ -203,6 +228,7 @@ jobs:
 
       - name: Decode Release Keystore (optional — only when GitHub Secrets exist)
         id: signing
+        if: steps.debug_apk.outputs.debug_built == 'true'
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -230,11 +256,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -x ./gradlew ]; then
-            ./gradlew :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          else
-            gradle :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
-          fi
+          "$GRADLE_CMD" :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-release.log
           ls -lh app/build/outputs/apk/release/*.apk
 
       - name: Upload Signed Release APK Artifact
@@ -251,12 +273,13 @@ jobs:
         shell: bash
         env:
           DEBUG_BUILT: ${{ steps.debug_apk.outputs.debug_built }}
+          APK_BYTES: ${{ steps.debug_apk.outputs.apk_bytes }}
           TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
           HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
           RELEASE_OUTCOME: ${{ steps.release_apk.outcome }}
         run: |
           DEBUG_TXT="FALHOU"
-          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (verificado)"; fi
+          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (${APK_BYTES} bytes)"; fi
           TEST_TXT="Nao executado"
           if [ "$TEST_OUTCOME" = "success" ]; then TEST_TXT="PASSOU"; elif [ "$TEST_OUTCOME" = "failure" ]; then TEST_TXT="FALHOU"; fi
           RELEASE_TXT="Ignorado (sem Secrets de assinatura)"
@@ -266,17 +289,29 @@ jobs:
             echo ""
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
-            echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
             echo "| Debug APK | $DEBUG_TXT |"
+            echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
             echo "| Release APK Assinado | $RELEASE_TXT |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Built APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ia-ii-*-apk
+          path: release-apks
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: steps.debug_apk.outputs.debug_built == 'true' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          files: release-apks/*.apk
           fail_on_unmatched_files: false
           generate_release_notes: true
