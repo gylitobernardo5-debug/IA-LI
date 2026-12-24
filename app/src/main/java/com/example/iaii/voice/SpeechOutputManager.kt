@@ -139,8 +139,13 @@ class SpeechOutputManager(
                 }
                 if (apiKey.isBlank()) {
                     val err = "Voz externa (${preset.displayName}) sem API Key configurada. Adicione a chave nas Definições."
-                    onSpeechError?.invoke(err)
-                    notifySpeaking(false, "")
+                    if (settings.allowAndroidTtsFallback) {
+                        onSpeechError?.invoke("$err A usar síntese Android alternativa conforme configurado.")
+                        speakNativeInternal(clean)
+                    } else {
+                        onSpeechError?.invoke(err)
+                        notifySpeaking(false, "")
+                    }
                     return@launch
                 }
                 notifySpeaking(true, clean)
@@ -181,9 +186,15 @@ class SpeechOutputManager(
                     }
                 }
                 if (!succeeded) {
-                    // Sem fallback silencioso para voz robótica Android: reporta erro real!
-                    onSpeechError?.invoke("Erro na voz natural (${preset.displayName}): $lastErrorMsg")
-                    notifySpeaking(false, "")
+                    val baseErr = "Erro na voz natural (${preset.displayName}): $lastErrorMsg"
+                    if (settings.allowAndroidTtsFallback) {
+                        onSpeechError?.invoke("$baseErr A usar síntese Android alternativa conforme configurado.")
+                        speakNativeInternal(clean)
+                    } else {
+                        // Sem fallback silencioso para voz robótica Android: reporta erro real!
+                        onSpeechError?.invoke(baseErr)
+                        notifySpeaking(false, "")
+                    }
                 }
             }
         } else {

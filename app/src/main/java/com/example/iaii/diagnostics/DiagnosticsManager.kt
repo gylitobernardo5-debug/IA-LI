@@ -74,10 +74,10 @@ class DiagnosticsManager(private val context: Context) {
         return listOf(
             DiagnosticItem(
                 id = "accessibility",
-                title = "AccessibilityService (leitura sem imagens)",
+                title = "AccessibilityService (leitura do ecrã)",
                 value = if (accessibilityActive) "Ativo" else "Inativo",
                 detail = if (accessibilityActive) {
-                    "Ligado em modo árvore acessível (canTakeScreenshot=false)."
+                    "Ligado em modo árvore acessível com captura visual opcional (OCR/IA) sob consentimento nas Definições."
                 } else {
                     "Ative em Definições > Acessibilidade > IA GG."
                 },

@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">IA GG</string>
     <string name="accessibility_service_label">IA GG — Leitura Acessível</string>
-    <string name="accessibility_service_description">Permite que a IA GG leia apenas a estrutura acessível do ecrã (textos, botões, separadores e listas) e execute gestos autorizados para cumprir comandos de voz. Nunca tira fotografias nem capturas de ecrã.</string>
+    <string name="accessibility_service_description">Permite que a IA GG leia a estrutura acessível do ecrã (textos, botões, separadores e listas) e execute gestos autorizados para cumprir comandos de voz. Captura visual pontual (OCR/IA) permanece desativada por padrão e só ocorre se a ativares manualmente nas Definições quando o ecrã não puder ser lido.</string>
     <string name="notification_channel_name">Serviço do Assistente IA GG</string>
     <string name="notification_channel_description">Mantém o balão flutuante e a escuta contínua ativos em segundo plano com paragem imediata.</string>
     <string name="notification_title">IA GG ativa</string>

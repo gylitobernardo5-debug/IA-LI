@@ -2,10 +2,15 @@ package com.example.iaii
 
 import android.app.Application
 import android.content.Context
+import com.example.iaii.accessibility.CaptureScreenshotOutcome
+import com.example.iaii.accessibility.IaIiAccessibilityService
+import com.example.iaii.accessibility.ScreenVisionReader
+import com.example.iaii.accessibility.VisionReadResult
 import com.example.iaii.ai.AiOrchestrator
 import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.diagnostics.DiagnosticsManager
 import com.example.iaii.engines.EngineRegistry
+import com.example.iaii.engines.EngineType
 import com.example.iaii.execution.CommandQueue
 import com.example.iaii.execution.ExecutionCoordinator
 import com.example.iaii.storage.IaIiDatabase
@@ -65,6 +70,35 @@ class AppContainer(context: Context) {
         },
         onStopListeningRequested = {
             voiceRecognizerManager.stop()
+        },
+        visionFallbackReader = {
+            if (!preferencesRepository.settings.value.allowScreenCaptureOcr) {
+                null
+            } else {
+                val service = IaIiAccessibilityService.instance
+                if (service == null) {
+                    null
+                } else {
+                    when (val shot = service.captureAuthorizedScreenshotJpegBase64()) {
+                        is CaptureScreenshotOutcome.Error -> shot.reason
+                        is CaptureScreenshotOutcome.Success -> {
+                            val candidates = engineRegistry.getAllConfigs()
+                                .filter { it.enabled && it.hasApiKey }
+                                .sortedWith(
+                                    compareByDescending<com.example.iaii.engines.EngineConfig> { it.type == EngineType.GOOGLE_GEMINI }
+                                        .thenBy { it.priority }
+                                )
+                            val chosen = candidates.firstOrNull()
+                            val apiKey = chosen?.let { secureKeyRepository.getApiKey(it.id) }.orEmpty()
+                            when (val vr = ScreenVisionReader.readScreenshotWithEngine(shot.jpegBase64, chosen, apiKey)) {
+                                is VisionReadResult.Success -> vr.textSummary
+                                is VisionReadResult.Unavailable -> vr.reason
+                                is VisionReadResult.Error -> vr.reason
+                            }
+                        }
+                    }
+                }
+            }
         }
     )
 

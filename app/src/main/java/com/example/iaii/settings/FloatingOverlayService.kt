@@ -58,6 +58,8 @@ class FloatingOverlayService : Service() {
     private var confirmLabel: TextView? = null
     private var actionButton: TextView? = null
     private var emergencyButton: TextView? = null
+    private var quickMenuPanel: LinearLayout? = null
+    private var pauseResumeItem: TextView? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -328,9 +330,88 @@ class FloatingOverlayService : Service() {
             contentDescription = "Paragem de emergência"
         }
 
+        val menuToggleBtn = TextView(this).apply {
+            text = "⋮"
+            setTextColor(Color.parseColor("#00E676"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(48)
+            background = roundedRect("#101F16", "#2B593D", 8)
+            contentDescription = "Abrir menu rápido da IA GG"
+        }
+
+        val menuPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = roundedRect("#0E1A13", "#2B593D", 8)
+            visibility = View.GONE
+        }
+
+        fun makeMenuItem(label: String, textColor: String = "#F1F7F3"): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor(textColor))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                gravity = Gravity.CENTER
+                minWidth = dp(112)
+                minHeight = dp(48)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = roundedRect("#15241B", "#2B593D", 6)
+            }
+        }
+
+        val openAppItem = makeMenuItem("Abrir IA GG", "#00E676")
+        val pauseOrResumeItem = makeMenuItem("Pausar")
+        val readScreenItem = makeMenuItem("Ler ecrã")
+        val closeBubbleItem = makeMenuItem("Fechar balão", "#FFC7C9")
+
+        val itemLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(4) }
+
+        menuPanel.addView(openAppItem)
+        menuPanel.addView(pauseOrResumeItem, itemLp)
+        menuPanel.addView(readScreenItem, itemLp)
+        menuPanel.addView(closeBubbleItem, itemLp)
+
         attachDragBehavior(root)
         attachDragBehavior(stateText)
         attachDragBehavior(msgText)
+        attachDragBehavior(menuToggleBtn) {
+            menuPanel.visibility = if (menuPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        attachDragBehavior(openAppItem) {
+            menuPanel.visibility = View.GONE
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            launch?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (launch != null) {
+                try {
+                    startActivity(launch)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        attachDragBehavior(pauseOrResumeItem) {
+            menuPanel.visibility = View.GONE
+            if (app.container.commandQueue.state.value == AssistantState.PAUSED) {
+                app.container.executionCoordinator.resumeCurrentTask()
+            } else {
+                app.container.executionCoordinator.pauseCurrentTask()
+            }
+        }
+        attachDragBehavior(readScreenItem) {
+            menuPanel.visibility = View.GONE
+            app.container.executionCoordinator.submitCommand("lê o ecrã atual")
+        }
+        attachDragBehavior(closeBubbleItem) {
+            menuPanel.visibility = View.GONE
+            app.container.preferencesRepository.update { it.copy(floatingEnabled = false) }
+            stopSelf()
+        }
         attachDragBehavior(mainBtn) {
             val hasMic = ContextCompat.checkSelfPermission(
                 this@FloatingOverlayService,
@@ -347,6 +428,8 @@ class FloatingOverlayService : Service() {
                 app.container.executionCoordinator.setListeningState(false)
             } else if (app.container.voiceRecognizerManager.isSessionActive()) {
                 app.container.voiceRecognizerManager.finishManually()
+            } else if (current == AssistantState.PAUSED) {
+                app.container.executionCoordinator.resumeCurrentTask()
             } else if (current == AssistantState.PLANNING ||
                 current == AssistantState.EXECUTING ||
                 current == AssistantState.VERIFYING ||
@@ -365,8 +448,19 @@ class FloatingOverlayService : Service() {
             }
         }
         attachDragBehavior(stopBtn) {
+            menuPanel.visibility = View.GONE
             app.container.voiceRecognizerManager.stop()
             app.container.executionCoordinator.emergencyStop()
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                stateText,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(menuToggleBtn)
         }
 
         val spacer = LinearLayout.LayoutParams(
@@ -374,8 +468,21 @@ class FloatingOverlayService : Service() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) }
 
-        root.addView(stateText)
+        root.addView(
+            headerRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
         root.addView(msgText)
+        root.addView(
+            menuPanel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        )
         root.addView(
             confirmBox,
             LinearLayout.LayoutParams(
@@ -393,6 +500,8 @@ class FloatingOverlayService : Service() {
         confirmLabel = confirmTitle
         actionButton = mainBtn
         emergencyButton = stopBtn
+        quickMenuPanel = menuPanel
+        pauseResumeItem = pauseOrResumeItem
 
         val settings = app.container.preferencesRepository.settings.value
         val params = buildLayoutParams(settings.floatingPosition, settings.floatingX, settings.floatingY)
@@ -424,6 +533,7 @@ class FloatingOverlayService : Service() {
                 statusBadge?.text = "IA GG · $label"
                 statusBadge?.setTextColor(Color.parseColor(colorHex))
                 actionButton?.text = actionLabel
+                pauseResumeItem?.text = if (ui.state == AssistantState.PAUSED) "Retomar" else "Pausar"
 
                 val shortMsg = ui.statusMessage.trim()
                 val shouldShowMsg = ui.state != AssistantState.READY && shortMsg.isNotBlank()

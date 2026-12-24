@@ -31,6 +31,7 @@ sealed interface ResolvedIntent {
 
     data object FacebookLikeVisible : ResolvedIntent
     data class ContinuousVideo(val mode: String, val intervalMs: Long) : ResolvedIntent
+    data class SettingsUninstallApp(val appName: String) : ResolvedIntent
     data object DelegateToAi : ResolvedIntent
 }
 
@@ -209,6 +210,13 @@ object IntentUnderstanding {
         // 5. Perguntas informativas e conversa normal (NUNCA abrem aplicações!)
         detectInformationalOrSmallTalk(norm, body)?.let { quickReply ->
             return ResolvedIntent.SmallTalkOrQuestion(trimmed, quickReply)
+        }
+
+        // 5b. Definições: desinstalar aplicação (SEMPRE exige confirmação antes de executar)
+        extractUninstallTarget(body, norm)?.let { appName ->
+            if (appName.isNotBlank() && !isAssistantSelfName(appName)) {
+                return ResolvedIntent.SettingsUninstallApp(appName)
+            }
         }
 
         // 6. Play Store: instalar/baixar app ("Vai na Play Store e instala Mini Militia")
@@ -432,6 +440,15 @@ object IntentUnderstanding {
             engineName = "Compreensão Natural",
             modelUsed = "workflow-video"
         )
+        is ResolvedIntent.SettingsUninstallApp -> ActionPlan(
+            reply = "Para desinstalar \"${intent.appName}\", vou abrir as Definições depois da tua confirmação.",
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(PlannedAction(ActionType.SETTINGS_UNINSTALL_APP, target = intent.appName)),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-uninstall"
+        )
         else -> null
     }
 
@@ -540,6 +557,29 @@ object IntentUnderstanding {
         } else {
             null
         }
+    }
+
+    private fun extractUninstallTarget(original: String, norm: String): String? {
+        val hasUninstallVerb = listOf("desinstala", "desinstalar", "uninstall", "apaga a app", "apagar a app", "remove a app", "remover a app")
+            .any { containsWord(norm, it) || norm.contains(it) }
+        val isRemoveFromSettings = (norm.contains("definicoes") || norm.contains("configuracoes") || norm.contains("settings")) &&
+            (containsWord(norm, "remove") || containsWord(norm, "remover") || containsWord(norm, "apaga") || containsWord(norm, "apagar"))
+        if (!hasUninstallVerb && !isRemoveFromSettings) return null
+
+        val patterns = listOf(
+            Regex("""(?:desinstala|desinstalar|uninstall|remove|remover|apaga|apagar)\s+(?:a\s+app|o\s+app|a\s+aplicacao|o\s+aplicativo|o\s+jogo|o|a)?\s*([^,.;!?]+?)(?:\s+(?:nas|das|em|pela|pelas)\s+(?:definicoes|configuracoes|settings)|\s*[,.;!?]|$)""", RegexOption.IGNORE_CASE)
+        )
+        for (regex in patterns) {
+            val match = regex.find(norm) ?: continue
+            val raw = match.groupValues[1]
+                .replace(Regex("""\b(por favor|pra mim|para mim|agora|nas definicoes|das definicoes|nas configuracoes|no telemovel)\b"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (raw.isNotBlank() && raw !in setOf("app", "aplicacao", "jogo", "isso", "ele", "ela")) {
+                return toDisplayCasing(original, raw)
+            }
+        }
+        return null
     }
 
     private fun extractPlayStoreInstallTarget(original: String, norm: String): Pair<String, Boolean>? {

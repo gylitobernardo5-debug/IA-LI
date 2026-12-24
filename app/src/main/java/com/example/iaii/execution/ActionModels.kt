@@ -2,20 +2,20 @@ package com.example.iaii.execution
 
 enum class AssistantState(val labelPt: String) {
     OFF("Desativado"),
-    CHECKING("A verificar"),
+    CHECKING("A observar"),
     READY("Pronto"),
-    LISTENING("A escutar"),
+    LISTENING("A ouvir"),
     UNDERSTANDING("A compreender"),
     RESPONDING("A responder"),
     PLANNING("A planear"),
     EXECUTING("A executar"),
     AWAITING_CHOICE("A aguardar escolha"),
-    AWAITING_AUTHORIZATION("A aguardar autorização"),
+    AWAITING_AUTHORIZATION("A aguardar confirmação"),
     VERIFYING("A verificar"),
     RECOVERING("A recuperar"),
-    PAUSED("Em pausa"),
-    CANCELLED("Cancelada"),
-    COMPLETED("Concluída"),
+    PAUSED("Pausado"),
+    CANCELLED("Cancelado"),
+    COMPLETED("Concluído"),
     ERROR("Falhou")
 }
 
@@ -36,7 +36,8 @@ enum class ActionType(val wireName: String) {
     LIKE_VISIBLE_POSTS("like_visible_posts"),
     CONTINUOUS_VIDEO_NEXT("continuous_video_next"),
     STOP_LOOP("stop_loop"),
-    CONVERSE_WITH_APP("converse_with_app");
+    CONVERSE_WITH_APP("converse_with_app"),
+    SETTINGS_UNINSTALL_APP("settings_uninstall_app");
 
     companion object {
         fun fromWireName(value: String): ActionType? {
@@ -87,8 +88,14 @@ data class PendingChoice(
     val appName: String,
     val query: String,
     val options: List<ChoiceOption>,
-    val installAfterOpen: Boolean = false
-)
+    val installAfterOpen: Boolean = false,
+    val actionKind: String = ACTION_PLAYSTORE_INSTALL
+) {
+    companion object {
+        const val ACTION_PLAYSTORE_INSTALL = "playstore_install"
+        const val ACTION_OPEN_SEARCH_RESULT = "open_search_result"
+    }
+}
 
 data class QueuedCommand(
     val id: Long,

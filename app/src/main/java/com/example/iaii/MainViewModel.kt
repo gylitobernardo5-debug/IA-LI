@@ -208,6 +208,14 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         container.executionCoordinator.selectPendingChoiceOption(option)
     }
 
+    fun pauseCurrentTask() {
+        container.executionCoordinator.pauseCurrentTask()
+    }
+
+    fun resumeCurrentTask() {
+        container.executionCoordinator.resumeCurrentTask()
+    }
+
     fun confirmPendingAction() {
         container.executionCoordinator.confirmPendingAction()
     }
@@ -642,6 +650,14 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setTtsEnabled(enabled: Boolean) {
         container.preferencesRepository.update { it.copy(ttsEnabled = enabled) }
+    }
+
+    fun setAllowAndroidTtsFallback(enabled: Boolean) {
+        container.preferencesRepository.update { it.copy(allowAndroidTtsFallback = enabled) }
+    }
+
+    fun setAllowScreenCaptureOcr(enabled: Boolean) {
+        container.preferencesRepository.update { it.copy(allowScreenCaptureOcr = enabled) }
     }
 
     fun setContinuousVoiceMode(enabled: Boolean) {

@@ -64,7 +64,8 @@ class ExecutionCoordinator(
     private val speechOutputManager: SpeechOutputManager? = null,
     private val onCommandLifecycleStarted: (() -> Unit)? = null,
     private val onCommandLifecycleFinished: (() -> Unit)? = null,
-    private val onStopListeningRequested: (() -> Unit)? = null
+    private val onStopListeningRequested: (() -> Unit)? = null,
+    private val visionFallbackReader: (suspend () -> String?)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val smartWorkflows = SmartWorkflows(appDiscoveryManager)
@@ -358,19 +359,34 @@ class ExecutionCoordinator(
                 onCommandLifecycleStarted?.invoke()
                 commandQueue.setState(AssistantState.EXECUTING)
                 updateStatus("A selecionar número ${option.index}: ${option.label}...")
-                val outcome = smartWorkflows.selectAndInstallPlayStoreOption(
-                    option = option,
-                    appQuery = pending.query,
-                    onStatus = { updateStatus(it) },
-                    onNarrate = { line ->
-                        _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
-                        if (preferencesRepository.settings.value.ttsEnabled) {
-                            speechOutputManager?.speak(line)
-                        }
-                    },
-                    stateMachine = taskStateMachine,
-                    isPausedProvider = { isTaskPaused }
-                )
+                val outcome = if (pending.actionKind == PendingChoice.ACTION_OPEN_SEARCH_RESULT) {
+                    smartWorkflows.selectAndOpenSearchResult(
+                        option = option,
+                        appName = pending.appName,
+                        onStatus = { updateStatus(it) },
+                        onNarrate = { line ->
+                            _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                            if (preferencesRepository.settings.value.ttsEnabled) {
+                                speechOutputManager?.speak(line)
+                            }
+                        },
+                        stateMachine = taskStateMachine
+                    )
+                } else {
+                    smartWorkflows.selectAndInstallPlayStoreOption(
+                        option = option,
+                        appQuery = pending.query,
+                        onStatus = { updateStatus(it) },
+                        onNarrate = { line ->
+                            _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                            if (preferencesRepository.settings.value.ttsEnabled) {
+                                speechOutputManager?.speak(line)
+                            }
+                        },
+                        stateMachine = taskStateMachine,
+                        isPausedProvider = { isTaskPaused }
+                    )
+                }
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
                     speechOutputManager?.speak(outcome.message)
@@ -614,7 +630,8 @@ class ExecutionCoordinator(
             it.action == ActionType.PLAYSTORE_INSTALL ||
                 it.action == ActionType.SEARCH_IN_APP ||
                 it.action == ActionType.CONVERSE_WITH_APP ||
-                it.action == ActionType.LIKE_VISIBLE_POSTS
+                it.action == ActionType.LIKE_VISIBLE_POSTS ||
+                it.action == ActionType.SETTINGS_UNINSTALL_APP
         }
         if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1 && !isWorkflowThatSpeaksResult) {
             speechOutputManager?.speak(replyText)
@@ -809,6 +826,8 @@ class ExecutionCoordinator(
                 else "Elemento \"${action.target}\" não visível neste momento."
             }
             ActionType.PLAYSTORE_INSTALL -> {
+                val activeVisionFallback: (suspend () -> String?)? =
+                    if (preferencesRepository.settings.value.allowScreenCaptureOcr) visionFallbackReader else null
                 val outcome = smartWorkflows.runPlayStoreInstall(
                     appName = action.target,
                     onStatus = { updateStatus(it) },
@@ -820,7 +839,8 @@ class ExecutionCoordinator(
                     },
                     autoSelectFirst = action.direction.equals("auto_first", ignoreCase = true),
                     stateMachine = taskStateMachine,
-                    isPausedProvider = { isTaskPaused }
+                    isPausedProvider = { isTaskPaused },
+                    visionFallback = activeVisionFallback
                 )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
@@ -834,7 +854,8 @@ class ExecutionCoordinator(
                         appName = "Play Store",
                         query = action.target,
                         options = outcome.awaitingChoice,
-                        installAfterOpen = true
+                        installAfterOpen = true,
+                        actionKind = PendingChoice.ACTION_PLAYSTORE_INSTALL
                     )
                     commandQueue.setState(AssistantState.AWAITING_CHOICE)
                     _uiState.value = _uiState.value.copy(
@@ -849,12 +870,53 @@ class ExecutionCoordinator(
                 val dir = action.direction.lowercase()
                 val openFirst = dir == "open_first" || dir == "open_first_short"
                 val preferShort = dir == "open_first_short"
+                val activeVisionFallback: (suspend () -> String?)? =
+                    if (preferencesRepository.settings.value.allowScreenCaptureOcr) visionFallbackReader else null
                 val outcome = smartWorkflows.runSearchInApp(
                     appTarget = action.target,
                     query = action.text,
                     openFirstResult = openFirst,
-                    preferShort = preferShort
-                ) { updateStatus(it) }
+                    preferShort = preferShort,
+                    onStatus = { updateStatus(it) },
+                    visionFallback = activeVisionFallback
+                )
+                _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                if (preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(outcome.message)
+                }
+                if (outcome.awaitingChoice.isNotEmpty()) {
+                    remainingActions.clear()
+                    currentGoalCompleted = true
+                    val choice = PendingChoice(
+                        contextLabel = action.target,
+                        appName = action.target,
+                        query = action.text,
+                        options = outcome.awaitingChoice,
+                        installAfterOpen = false,
+                        actionKind = PendingChoice.ACTION_OPEN_SEARCH_RESULT
+                    )
+                    commandQueue.setState(AssistantState.AWAITING_CHOICE)
+                    _uiState.value = _uiState.value.copy(
+                        state = AssistantState.AWAITING_CHOICE,
+                        pendingChoice = choice,
+                        statusMessage = outcome.message
+                    )
+                }
+                outcome.message
+            }
+            ActionType.SETTINGS_UNINSTALL_APP -> {
+                val outcome = smartWorkflows.runSettingsUninstallApp(
+                    appName = action.target,
+                    onStatus = { updateStatus(it) },
+                    onNarrate = { line ->
+                        _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(line)
+                        }
+                    },
+                    stateMachine = taskStateMachine,
+                    isPausedProvider = { isTaskPaused }
+                )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
                     speechOutputManager?.speak(outcome.message)

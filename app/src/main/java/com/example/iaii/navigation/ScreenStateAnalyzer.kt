@@ -168,11 +168,12 @@ object ScreenStateAnalyzer {
      * Encontra o primeiro resultado real de vídeo ou Short (ex.: YouTube) após uma pesquisa,
      * ignorando barra de pesquisa, chips de filtro, anúncios e botões de navegação.
      */
-    fun findFirstMediaResult(
+    fun findMediaResults(
         snapshot: ScreenSnapshot,
         query: String,
-        preferShort: Boolean = false
-    ): ScreenElement? {
+        preferShort: Boolean = false,
+        maxCount: Int = 5
+    ): List<ScreenElement> {
         val queryNorm = ScreenElement.normalizeToken(query)
         val queryTokens = queryNorm.split(Regex("\\s+")).filter { it.length >= 2 }
         val maxBottom = snapshot.elements.maxOfOrNull { it.bounds.bottom } ?: 0
@@ -218,17 +219,23 @@ object ScreenStateAnalyzer {
             if (score >= 45) el to score else null
         }
 
-        return scored
+        val strong = scored
+            .filter { it.second >= 55 }
             .sortedWith(compareBy<Pair<ScreenElement, Int>> { it.first.bounds.top }.thenByDescending { it.second })
-            .firstOrNull { pair ->
-                // Preferir o primeiro item de cima que tenha pontuação sólida
-                pair.second >= 55
-            }?.first
-            ?: scored
-                .sortedWith(compareByDescending<Pair<ScreenElement, Int>> { it.second }.thenBy { it.first.bounds.top })
-                .firstOrNull()
-                ?.first
+        val ordered = if (strong.isNotEmpty()) strong else {
+            scored.sortedWith(compareByDescending<Pair<ScreenElement, Int>> { it.second }.thenBy { it.first.bounds.top })
+        }
+        return ordered
+            .distinctBy { ScreenElement.normalizeToken(it.first.displayLabel) }
+            .take(maxCount)
+            .map { it.first }
     }
+
+    fun findFirstMediaResult(
+        snapshot: ScreenSnapshot,
+        query: String,
+        preferShort: Boolean = false
+    ): ScreenElement? = findMediaResults(snapshot, query, preferShort, maxCount = 1).firstOrNull()
 
     /**
      * Localiza o botão Enviar numa aplicação de chat/IA (ex.: Gemini, ChatGPT, WhatsApp).

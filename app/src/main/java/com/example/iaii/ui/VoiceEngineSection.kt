@@ -58,7 +58,8 @@ fun VoiceEngineSection(
     onPreviewVoice: (providerId: String, baseUrl: String, model: String, voiceId: String, typedApiKey: String) -> Unit,
     discoveredModels: List<VoiceModelInfo> = emptyList(),
     testProgress: String? = null,
-    onTestAllModels: (providerId: String, baseUrl: String, typedApiKey: String) -> Unit = { _, _, _ -> }
+    onTestAllModels: (providerId: String, baseUrl: String, typedApiKey: String) -> Unit = { _, _, _ -> },
+    onSetAllowAndroidTtsFallback: (Boolean) -> Unit = {}
 ) {
     var selectedProviderId by remember(settings.voiceEngineProvider) {
         mutableStateOf(settings.voiceEngineProvider)
@@ -123,6 +124,31 @@ fun VoiceEngineSection(
                 },
                 modifier = Modifier.testTag("voice_engine_enabled_switch")
             )
+        }
+
+        if (settings.voiceEngineEnabled && preset.supportsExternalTts) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Alternativa Android TTS se a API falhar",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = "Desativado por padrão. Se ativo, avisa o erro real e usa a síntese Android.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.allowAndroidTtsFallback,
+                    onCheckedChange = onSetAllowAndroidTtsFallback,
+                    modifier = Modifier.testTag("allow_android_tts_fallback_switch")
+                )
+            }
         }
 
         FlowRow(

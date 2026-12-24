@@ -50,6 +50,15 @@ object ActionValidator {
                     return ActionValidationResult.Rejected("converse_with_app requer a aplicação de IA (target).")
                 }
             }
+            ActionType.SETTINGS_UNINSTALL_APP -> {
+                if (action.target.isBlank()) {
+                    return ActionValidationResult.Rejected("settings_uninstall_app requer o nome da aplicação a desinstalar.")
+                }
+                return ActionValidationResult.NeedsConfirmation(
+                    category = RiskCategory.DELETE,
+                    reason = "Vou abrir as Definições para desinstalar \"${action.target}\" através da confirmação oficial do Android. Confirmas?"
+                )
+            }
             ActionType.FIND_AND_CLICK, ActionType.LONG_CLICK, ActionType.VERIFY_ELEMENT -> {
                 if (action.target.isBlank()) {
                     return ActionValidationResult.Rejected("${action.action.wireName} requer o texto ou descrição do elemento.")

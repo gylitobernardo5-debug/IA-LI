@@ -64,6 +64,8 @@ fun SettingsScreen(
     discoveredVoiceModels: List<VoiceModelInfo> = emptyList(),
     voiceTestProgress: String? = null,
     onTestAllVoiceModels: (String, String, String) -> Unit = { _, _, _ -> },
+    onSetAllowScreenCaptureOcr: (Boolean) -> Unit = {},
+    onSetAllowAndroidTtsFallback: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -99,6 +101,29 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(if (accessibilityEnabled) "Rever nas Definições" else "Ativar Acessibilidade")
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Leitura visual opcional (OCR/IA)",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Usa captura pontual em memória APENAS quando o ecrã não expõe elementos acessíveis. Nada é gravado em disco.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.allowScreenCaptureOcr,
+                        onCheckedChange = onSetAllowScreenCaptureOcr,
+                        modifier = Modifier.testTag("allow_screen_capture_ocr_switch")
+                    )
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -382,7 +407,8 @@ fun SettingsScreen(
                 onPreviewVoice = onPreviewVoiceEngine,
                 discoveredModels = discoveredVoiceModels,
                 testProgress = voiceTestProgress,
-                onTestAllModels = onTestAllVoiceModels
+                onTestAllModels = onTestAllVoiceModels,
+                onSetAllowAndroidTtsFallback = onSetAllowAndroidTtsFallback
             )
         }
     }

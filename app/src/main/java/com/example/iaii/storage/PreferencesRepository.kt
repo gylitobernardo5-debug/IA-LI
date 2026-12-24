@@ -29,7 +29,9 @@ data class UserSettings(
     val voiceEngineEnabled: Boolean = false,
     val voiceWorkingModelsCsv: String = "",
     val customPrompt: String = "",
-    val customPromptEnabled: Boolean = false
+    val customPromptEnabled: Boolean = false,
+    val allowScreenCaptureOcr: Boolean = false,
+    val allowAndroidTtsFallback: Boolean = false
 )
 
 class PreferencesRepository(context: Context) {
@@ -65,7 +67,9 @@ class PreferencesRepository(context: Context) {
             voiceEngineEnabled = prefs.getBoolean(KEY_VOICE_ENGINE_ENABLED, false),
             voiceWorkingModelsCsv = prefs.getString(KEY_VOICE_WORKING_MODELS, "") ?: "",
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "") ?: "",
-            customPromptEnabled = prefs.getBoolean(KEY_CUSTOM_PROMPT_ENABLED, false)
+            customPromptEnabled = prefs.getBoolean(KEY_CUSTOM_PROMPT_ENABLED, false),
+            allowScreenCaptureOcr = prefs.getBoolean(KEY_ALLOW_SCREEN_CAPTURE_OCR, false),
+            allowAndroidTtsFallback = prefs.getBoolean(KEY_ALLOW_ANDROID_TTS_FALLBACK, false)
         )
     }
 
@@ -94,6 +98,8 @@ class PreferencesRepository(context: Context) {
             .putString(KEY_VOICE_WORKING_MODELS, updated.voiceWorkingModelsCsv)
             .putString(KEY_CUSTOM_PROMPT, updated.customPrompt)
             .putBoolean(KEY_CUSTOM_PROMPT_ENABLED, updated.customPromptEnabled)
+            .putBoolean(KEY_ALLOW_SCREEN_CAPTURE_OCR, updated.allowScreenCaptureOcr)
+            .putBoolean(KEY_ALLOW_ANDROID_TTS_FALLBACK, updated.allowAndroidTtsFallback)
             .apply()
         _settings.value = updated
     }
@@ -130,5 +136,7 @@ class PreferencesRepository(context: Context) {
         private const val KEY_VOICE_WORKING_MODELS = "voice_working_models"
         private const val KEY_CUSTOM_PROMPT = "custom_prompt"
         private const val KEY_CUSTOM_PROMPT_ENABLED = "custom_prompt_enabled"
+        private const val KEY_ALLOW_SCREEN_CAPTURE_OCR = "allow_screen_capture_ocr"
+        private const val KEY_ALLOW_ANDROID_TTS_FALLBACK = "allow_android_tts_fallback"
     }
 }

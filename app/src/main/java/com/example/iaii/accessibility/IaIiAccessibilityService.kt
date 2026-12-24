@@ -3,21 +3,31 @@ package com.example.iaii.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
+sealed interface CaptureScreenshotOutcome {
+    data class Success(val jpegBase64: String, val width: Int, val height: Int) : CaptureScreenshotOutcome
+    data class Error(val reason: String) : CaptureScreenshotOutcome
+}
+
 /**
- * Serviço nativo de acessibilidade da IA Ii.
- * Lê exclusivamente a árvore acessível de texto e estrutura.
- * PROIBIDO tirar capturas de ecrã ou fotografias (canTakeScreenshot=false).
+ * Serviço nativo de acessibilidade da IA GG.
+ * Lê prioritariamente a árvore acessível de texto e estrutura.
+ * Captura pontual de ecrã em memória (sem gravar em disco) só é acionada se o utilizador
+ * ativar explicitamente a leitura visual opcional (OCR/IA) nas Definições.
  */
 class IaIiAccessibilityService : AccessibilityService() {
 
@@ -76,6 +86,93 @@ class IaIiAccessibilityService : AccessibilityService() {
             }
         }
         return snapshot
+    }
+
+    /**
+     * Captura pontual e efémera do ecrã em memória (JPEG reduzido, sem gravar em ficheiro).
+     * Deve ser chamada APENAS quando o utilizador ativou explicitamente a leitura visual opcional
+     * e a árvore acessível não contém elementos suficientes.
+     */
+    suspend fun captureAuthorizedScreenshotJpegBase64(
+        maxWidthPx: Int = 720,
+        quality: Int = 72
+    ): CaptureScreenshotOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return CaptureScreenshotOutcome.Error("Captura visual por acessibilidade requer Android 11 ou superior.")
+        }
+        return suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            val hwBuffer = result.hardwareBuffer
+                            var rawBmp: Bitmap? = null
+                            var softBmp: Bitmap? = null
+                            var scaledBmp: Bitmap? = null
+                            try {
+                                rawBmp = Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
+                                softBmp = rawBmp?.copy(Bitmap.Config.ARGB_8888, false)
+                                if (softBmp == null) {
+                                    if (cont.isActive) {
+                                        cont.resume(CaptureScreenshotOutcome.Error("Não consegui converter a captura do ecrã em memória."))
+                                    }
+                                    return
+                                }
+                                val targetBmp = if (softBmp.width > maxWidthPx && softBmp.width > 0) {
+                                    val ratio = maxWidthPx.toFloat() / softBmp.width.toFloat()
+                                    val targetH = (softBmp.height * ratio).toInt().coerceAtLeast(1)
+                                    scaledBmp = Bitmap.createScaledBitmap(softBmp, maxWidthPx, targetH, true)
+                                    scaledBmp
+                                } else {
+                                    softBmp
+                                }
+                                val out = ByteArrayOutputStream()
+                                targetBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 90), out)
+                                val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                if (cont.isActive) {
+                                    cont.resume(CaptureScreenshotOutcome.Success(encoded, targetBmp.width, targetBmp.height))
+                                }
+                            } catch (e: OutOfMemoryError) {
+                                if (cont.isActive) {
+                                    cont.resume(CaptureScreenshotOutcome.Error("Memória insuficiente para ler a imagem do ecrã."))
+                                }
+                            } catch (e: Exception) {
+                                if (cont.isActive) {
+                                    cont.resume(CaptureScreenshotOutcome.Error("Falha ao processar a captura: ${e.localizedMessage ?: "erro interno"}"))
+                                }
+                            } finally {
+                                scaledBmp?.takeIf { it !== softBmp }?.recycle()
+                                softBmp?.recycle()
+                                rawBmp?.recycle()
+                                hwBuffer.close()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            val msg = when (errorCode) {
+                                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                    "O ecrã atual está protegido pelo sistema (FLAG_SECURE) e não permite leitura visual."
+                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                    "Aguarda um instante antes de tentar nova leitura visual do ecrã."
+                                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                    "Permissão de captura via acessibilidade indisponível neste dispositivo."
+                                else ->
+                                    "Não foi possível capturar o ecrã (código $errorCode)."
+                            }
+                            if (cont.isActive) {
+                                cont.resume(CaptureScreenshotOutcome.Error(msg))
+                            }
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                if (cont.isActive) {
+                    cont.resume(CaptureScreenshotOutcome.Error("Erro ao iniciar leitura visual: ${e.localizedMessage ?: "indisponível"}"))
+                }
+            }
+        }
     }
 
     fun findAndClick(target: String, longClick: Boolean = false): Boolean {

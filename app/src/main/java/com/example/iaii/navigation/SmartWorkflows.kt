@@ -45,7 +45,8 @@ class SmartWorkflows(
         onNarrate: (String) -> Unit = {},
         autoSelectFirst: Boolean = false,
         stateMachine: TaskStateMachine? = null,
-        isPausedProvider: () -> Boolean = { false }
+        isPausedProvider: () -> Boolean = { false },
+        visionFallback: (suspend () -> String?)? = null
     ): WorkflowOutcome {
         val cleanName = appName.trim()
         if (cleanName.isEmpty()) {
@@ -166,7 +167,8 @@ class SmartWorkflows(
             timeoutMs = 12_000L
         )
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
-            return WorkflowOutcome(false, "Os resultados da Play Store não ficaram disponíveis.")
+            val ocrNote = visionFallback?.invoke()
+            return WorkflowOutcome(false, formatUnreadableScreenMessage("Play Store", ocrNote))
         }
 
         // Verifica primeiro se já abriu diretamente a página da app com botão Instalar.
@@ -440,7 +442,8 @@ class SmartWorkflows(
         query: String,
         openFirstResult: Boolean = false,
         preferShort: Boolean = false,
-        onStatus: (String) -> Unit
+        onStatus: (String) -> Unit,
+        visionFallback: (suspend () -> String?)? = null
     ): WorkflowOutcome {
         val cleanApp = appTarget.trim()
         val cleanQuery = query.trim()
@@ -534,16 +537,46 @@ class SmartWorkflows(
                 })
             )
 
+        if (afterSnap == null || afterSnap.elements.isEmpty()) {
+            val ocrNote = visionFallback?.invoke()
+            return WorkflowOutcome(false, formatUnreadableScreenMessage(cleanApp, ocrNote))
+        }
+
         if (!openFirstResult) {
+            val mediaResults = ScreenStateAnalyzer.findMediaResults(afterSnap, cleanQuery, preferShort, maxCount = 4)
+            if (mediaResults.isNotEmpty()) {
+                val options = mediaResults.mapIndexed { idx, el ->
+                    ChoiceOption(
+                        index = idx + 1,
+                        label = el.displayLabel.take(64),
+                        boundsLeft = el.bounds.left,
+                        boundsTop = el.bounds.top,
+                        boundsRight = el.bounds.right,
+                        boundsBottom = el.bounds.bottom
+                    )
+                }
+                val readOut = buildString {
+                    append("Encontrei ${options.size} resultados em $cleanApp. ")
+                    options.forEach { opt ->
+                        append("Número ${opt.index}: ${opt.label}. ")
+                    }
+                    append("Qual queres abrir?")
+                }
+                return WorkflowOutcome(
+                    success = true,
+                    message = readOut,
+                    awaitingChoice = options
+                )
+            }
             return if (resultsVisible) {
                 WorkflowOutcome(
                     true,
-                    "Pesquisa por \"$cleanQuery\" apresentada em $cleanApp. Estou pronto para o próximo comando."
+                    "Pesquisa por \"$cleanQuery\" apresentada em $cleanApp. Não encontrei títulos clicáveis claros para ler em lista."
                 )
             } else {
                 WorkflowOutcome(
-                    true,
-                    "Escrevi \"$cleanQuery\" na pesquisa de $cleanApp e enviei o pedido. Confirma os resultados no ecrã."
+                    false,
+                    "Escrevi \"$cleanQuery\" em $cleanApp, mas não consegui confirmar os resultados no ecrã."
                 )
             }
         }
@@ -599,6 +632,120 @@ class SmartWorkflows(
                 "Toquei no primeiro resultado (\"$targetTitle\"), mas não confirmei a abertura em $cleanApp."
             )
         }
+    }
+
+    suspend fun selectAndOpenSearchResult(
+        option: ChoiceOption,
+        appName: String,
+        onStatus: (String) -> Unit,
+        onNarrate: (String) -> Unit = {},
+        stateMachine: TaskStateMachine? = null
+    ): WorkflowOutcome {
+        val service = serviceProvider()
+            ?: return WorkflowOutcome(false, "O Serviço de Acessibilidade não está ativo para abrir a opção.")
+
+        stateMachine?.confirmUserChoice(option.label)
+        val msg = "Está bem, vou abrir o número ${option.index}: ${option.label}."
+        onStatus(msg)
+        onNarrate(msg)
+
+        val beforeFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
+        val bounds = ScreenBounds(option.boundsLeft, option.boundsTop, option.boundsRight, option.boundsBottom)
+        val clicked = service.findAndClickWithFallback(option.label) || service.clickElementBounds(bounds)
+        if (!clicked) {
+            return WorkflowOutcome(false, "Não consegui clicar no resultado \"${option.label}\" em $appName.")
+        }
+        val after = waitForChangeOrEditable(service, beforeFp, timeoutMs = 4500L)
+        val confirmed = after != null && (after.hasVideoPlayer || after.fingerprint != beforeFp)
+        return if (confirmed) {
+            WorkflowOutcome(true, "Abri \"${option.label}\" em $appName.")
+        } else {
+            WorkflowOutcome(false, "Toquei em \"${option.label}\", mas não consegui confirmar a abertura em $appName.")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2B. DEFINIÇÕES: ABRIR DETALHES, ACIONAR DESINSTALAÇÃO OFICIAL E VERIFICAR
+    // -------------------------------------------------------------------------
+    suspend fun runSettingsUninstallApp(
+        appName: String,
+        onStatus: (String) -> Unit,
+        onNarrate: (String) -> Unit = {},
+        stateMachine: TaskStateMachine? = null,
+        isPausedProvider: () -> Boolean = { false }
+    ): WorkflowOutcome {
+        val cleanName = appName.trim()
+        if (cleanName.isEmpty()) {
+            return WorkflowOutcome(false, "Indica o nome da aplicação que queres desinstalar.")
+        }
+        val allApps = appDiscoveryManager.getAllApps()
+        val resolvedPkg = resolvePackageName(cleanName, allApps)
+            ?: return WorkflowOutcome(false, "Não encontrei a aplicação \"$cleanName\" instalada neste dispositivo.")
+
+        val displayLabel = allApps.firstOrNull { it.packageName == resolvedPkg }?.label ?: cleanName
+        awaitIfPaused(isPausedProvider, onStatus)
+        stateMachine?.transition(TaskState.OPENING_APP, "A abrir Definições de $displayLabel")
+        onStatus("A abrir as Definições de \"$displayLabel\"...")
+        onNarrate("Vou abrir os detalhes de $displayLabel nas Definições.")
+
+        val opened = appDiscoveryManager.openAppDetails(resolvedPkg)
+        if (!opened) {
+            return WorkflowOutcome(false, "Não consegui abrir os detalhes de \"$displayLabel\" nas Definições.")
+        }
+
+        val service = serviceProvider()
+            ?: return WorkflowOutcome(
+                true,
+                "Abri os detalhes de \"$displayLabel\" nas Definições. Toca em Desinstalar no ecrã (Acessibilidade inativa)."
+            )
+
+        val settingsSnap = waitForPhase(
+            service = service,
+            expectedPackagePart = "settings",
+            accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.RESULTS_READY),
+            timeoutMs = 6000L
+        )
+        if (settingsSnap == null || settingsSnap.elements.isEmpty()) {
+            return WorkflowOutcome(
+                false,
+                formatUnreadableScreenMessage("Definições")
+            )
+        }
+
+        awaitIfPaused(isPausedProvider, onStatus)
+        val uninstallBtn = settingsSnap.elements.firstOrNull { el ->
+            val norm = ScreenElement.normalizeToken("${el.text} ${el.contentDescription}")
+            el.isClickable && el.isEnabled &&
+                (norm == "desinstalar" || norm == "uninstall" || norm.startsWith("desinstalar "))
+        }
+        if (uninstallBtn == null) {
+            return WorkflowOutcome(
+                false,
+                "Abri as Definições de \"$displayLabel\", mas não encontrei um botão Desinstalar ativo (pode ser uma app do sistema ou desativada)."
+            )
+        }
+
+        val clicked = service.findAndClickWithFallback(uninstallBtn.displayLabel.ifBlank { "Desinstalar" }) ||
+            service.clickElementBounds(uninstallBtn.bounds)
+        if (!clicked) {
+            return WorkflowOutcome(false, "Não consegui tocar em Desinstalar nas Definições de \"$displayLabel\".")
+        }
+
+        stateMachine?.transition(TaskState.WAITING_SYSTEM_CONFIRMATION, "A aguardar confirmação oficial do Android")
+        onStatus("Iniciei a desinstalação. Confirma no diálogo oficial do Android.")
+        onNarrate("Confirma a desinstalação no ecrã do Android.")
+
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
+            delay(1000L)
+            if (!appDiscoveryManager.isPackageInstalled(resolvedPkg)) {
+                return WorkflowOutcome(true, "Verificado: \"$displayLabel\" foi desinstalada.")
+            }
+        }
+        return WorkflowOutcome(
+            true,
+            "Pedido de desinstalação de \"$displayLabel\" aberto no Android. Confirma no diálogo do sistema (a aplicação ainda consta instalada)."
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1013,6 +1160,15 @@ class SmartWorkflows(
                 norm.startsWith("parar de passar") ||
                 norm.startsWith("cancela ") ||
                 norm.startsWith("cancelar ")
+        }
+
+        fun formatUnreadableScreenMessage(appLabel: String, visionNote: String? = null): String {
+            val base = "Não consegui ler o ecrã atual de $appLabel através da acessibilidade."
+            return if (!visionNote.isNullOrBlank()) {
+                "$base Leitura visual: $visionNote"
+            } else {
+                "$base Não posso afirmar que o resultado não existe; verifica se o ecrã está desbloqueado ou ativa a leitura visual opcional nas Definições."
+            }
         }
 
         /**

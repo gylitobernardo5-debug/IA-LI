@@ -220,6 +220,10 @@ fun IaIiApp(
                             onOpenSettings = { viewModel.navigateTo(AppDestination.SETTINGS) },
                             onInterruptSpeech = viewModel::interruptSpeaking,
                             onSelectChoiceOption = viewModel::selectPendingChoice,
+                            onOpenPrompt = { viewModel.navigateTo(AppDestination.PROMPT) },
+                            onOpenDiagnostics = { viewModel.navigateTo(AppDestination.DIAGNOSTICS) },
+                            onPauseTask = viewModel::pauseCurrentTask,
+                            onResumeTask = viewModel::resumeCurrentTask,
                             modifier = contentModifier
                         )
                         AppDestination.PROMPT -> CustomPromptScreen(
@@ -304,6 +308,8 @@ fun IaIiApp(
                             discoveredVoiceModels = discoveredVoiceModels,
                             voiceTestProgress = voiceTestProgress,
                             onTestAllVoiceModels = viewModel::testAllVoiceModels,
+                            onSetAllowScreenCaptureOcr = viewModel::setAllowScreenCaptureOcr,
+                            onSetAllowAndroidTtsFallback = viewModel::setAllowAndroidTtsFallback,
                             modifier = contentModifier
                         )
                     }

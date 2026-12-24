@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build, Test & Verify IA GG APK
+    name: Validate, Build, Test & Verify IA GG APK
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -68,12 +68,11 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
 
-          # Pré-aceitar licenças oficiais do Android SDK (evita SIGPIPE com yes | sdkmanager sob pipefail)
+          # Pre-accept official Android SDK licenses (avoids SIGPIPE under pipefail)
           mkdir -p "$SDK_DIR/licenses"
           printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
           printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
 
-          # Localizar sdkmanager se já existir no runner (ubuntu-latest já inclui o SDK)
           SDKMANAGER=""
           for candidate in \
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
@@ -86,7 +85,7 @@ jobs:
           done
 
           if [ -n "$SDKMANAGER" ]; then
-            echo "sdkmanager encontrado em: $SDKMANAGER"
+            echo "sdkmanager found at: $SDKMANAGER"
             set +e
             set +o pipefail
             yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1
@@ -95,17 +94,16 @@ jobs:
               "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "platforms;android-37.0" || \
               "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37" || \
               "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=3 "platforms;android-37.0" || \
-              echo "::warning::platforms;android-37.0 não instalado antecipadamente; o AGP tentará obter automaticamente."
+              echo "::warning::platforms;android-37.0 not pre-installed; AGP will attempt auto-download."
             "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;37.0.0" || \
               "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "build-tools;37.0.0" || \
-              echo "::warning::build-tools;37.0.0 não instalado antecipadamente; o AGP tentará obter automaticamente."
+              echo "::warning::build-tools;37.0.0 not pre-installed; AGP will attempt auto-download."
             set -o pipefail
             set -e
           else
-            echo "::warning::sdkmanager não encontrado; o AGP usará o SDK em $SDK_DIR e fará download automático se necessário."
+            echo "::warning::sdkmanager not found; AGP will use SDK at $SDK_DIR."
           fi
 
-          echo "SDK_DIR=$SDK_DIR"
           ls -1 "$SDK_DIR/platforms" "$SDK_DIR/build-tools" 2>/dev/null || true
 
       - name: Setup Gradle 9.3.1 with cache
@@ -114,13 +112,13 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: Prepare .env, debug.keystore & validate Gradle runner
+      - name: Prepare .env, debug.keystore & validate project config
         id: gradle_prep
         shell: bash
         run: |
           set -euo pipefail
 
-          # Sem dependência de API Keys pessoais para compilar
+          # Zero dependency on personal API keys to compile
           if [ ! -f .env ]; then
             if [ -f .env.example ]; then
               cp .env.example .env
@@ -129,14 +127,12 @@ jobs:
             fi
           fi
 
-          # Garantir debug.keystore válido (sem modificar signingConfigs do projeto)
+          # Ensure valid debug.keystore without modifying project signingConfigs
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            echo "A descodificar debug.keystore de debug.keystore.base64..."
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
           fi
 
           if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-            echo "A gerar debug.keystore padrão..."
             rm -f debug.keystore
             keytool -genkeypair -noprompt \
               -keystore debug.keystore \
@@ -149,13 +145,40 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # Validar ficheiros obrigatórios do projeto
+          # Validate required files & AndroidManifest / applicationId integrity
           test -f settings.gradle.kts
           test -f build.gradle.kts
           test -f app/build.gradle.kts
           test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/res/xml/accessibility_service_config.xml
 
-          # Escolher executável Gradle: gradlew se funcionar, senão gradle 9.3.1 do setup-gradle
+          python3 - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+
+          manifest_path = pathlib.Path("app/src/main/AndroidManifest.xml")
+          ET.parse(manifest_path)
+          manifest_txt = manifest_path.read_text(encoding="utf-8")
+          for required in [
+              "IaIiAccessibilityService",
+              "FloatingOverlayService",
+              "RECORD_AUDIO",
+              "SYSTEM_ALERT_WINDOW",
+              "FOREGROUND_SERVICE",
+          ]:
+              if required not in manifest_txt:
+                  sys.exit(f"Missing required manifest entry: {required}")
+
+          acc_xml = pathlib.Path("app/src/main/res/xml/accessibility_service_config.xml")
+          ET.parse(acc_xml)
+
+          gradle_txt = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          if 'applicationId = "com.aistudio.iaii.mzqrvx"' not in gradle_txt:
+              sys.exit("Expected applicationId com.aistudio.iaii.mzqrvx not found in app/build.gradle.kts")
+
+          print("Project config, manifest & accessibility XML validated successfully.")
+          PY
+
+          # Select working Gradle runner
           GRADLE_CMD="gradle"
           if [ -f ./gradlew ] && [ -s gradle/wrapper/gradle-wrapper.jar ]; then
             sed -i 's/\r$//' ./gradlew
@@ -163,15 +186,40 @@ jobs:
             if ./gradlew --version >/dev/null 2>&1; then
               GRADLE_CMD="./gradlew"
             else
-              echo "::warning::gradlew falhou ao arrancar — a usar Gradle 9.3.1 instalado pelo runner."
+              echo "::warning::gradlew failed to start — using Gradle 9.3.1 installed by runner."
             fi
           else
-            echo "::warning::gradlew ou gradle-wrapper.jar ausente — a usar Gradle 9.3.1 instalado pelo runner."
+            echo "::warning::gradlew or gradle-wrapper.jar missing — using Gradle 9.3.1 installed by runner."
           fi
 
           echo "GRADLE_CMD=$GRADLE_CMD" >> "$GITHUB_ENV"
-          echo "Executável selecionado: $GRADLE_CMD"
+          echo "Selected Gradle executable: $GRADLE_CMD"
           "$GRADLE_CMD" --version
+
+      - name: Run Unit & Robolectric Regression Tests (strict gate BEFORE artifact upload)
+        id: unit_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
+
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          if not files:
+              sys.exit("No JUnit XML test results found!")
+          total = failed = errors = skipped = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              total += int(root.attrib.get("tests", 0))
+              failed += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(f"Test summary: total={total}, failures={failed}, errors={errors}, skipped={skipped}")
+          if total == 0 or failed > 0 or errors > 0:
+              sys.exit(f"Regression test gate failed (total={total}, failures={failed}, errors={errors}).")
+          PY
 
       - name: Build Debug APK (strict — real errors fail build)
         id: debug_apk
@@ -183,37 +231,57 @@ jobs:
 
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
-            echo "::error::APK esperado não existe ou está vazio: $APK_PATH"
-            exit 1
-          fi
-          APK_BYTES=$(stat -c%s "$APK_PATH")
-          if [ "$APK_BYTES" -lt 100000 ]; then
-            echo "::error::APK gerado é demasiado pequeno (${APK_BYTES} bytes)."
+            echo "::error::Expected APK missing or empty: $APK_PATH"
             exit 1
           fi
           cp "$APK_PATH" dist-apk/IA-GG-debug.apk
-          echo "debug_built=true" >> "$GITHUB_OUTPUT"
-          echo "apk_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
-          echo "Debug APK IA GG verificado (${APK_BYTES} bytes):"
+
+      - name: Verify Debug APK Integrity & armeabi-v7a Compatibility
+        id: verify_debug_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, zipfile
+
+          apk = "dist-apk/IA-GG-debug.apk"
+          size = os.path.getsize(apk)
+          if size < 100_000:
+              sys.exit(f"APK too small: {size} bytes")
+
+          with zipfile.ZipFile(apk, "r") as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  sys.exit(f"Corrupt zip entry inside APK: {bad}")
+              names = set(zf.namelist())
+              if "AndroidManifest.xml" not in names:
+                  sys.exit("AndroidManifest.xml missing from APK")
+              if not any(n.startswith("classes") and n.endswith(".dex") for n in names):
+                  sys.exit("No DEX files found inside APK")
+              native_libs = sorted(n for n in names if n.startswith("lib/") and n.endswith(".so"))
+              abis = sorted({n.split("/")[1] for n in native_libs if len(n.split("/")) >= 3})
+              if abis:
+                  print(f"Native ABIs found: {abis}")
+                  if "armeabi-v7a" not in abis:
+                      sys.exit(f"APK contains native libs {abis} but is missing armeabi-v7a!")
+                  print("armeabi-v7a native library compatibility VERIFIED.")
+              else:
+                  print("Pure DEX/universal APK (no native .so libraries) — compatible with armeabi-v7a.")
+          print(f"APK integrity verified: {apk} ({size} bytes)")
+          PY
+          echo "debug_verified=true" >> "$GITHUB_OUTPUT"
+          echo "apk_bytes=$(stat -c%s dist-apk/IA-GG-debug.apk)" >> "$GITHUB_OUTPUT"
           ls -lh dist-apk/IA-GG-debug.apk
           sha256sum dist-apk/IA-GG-debug.apk
 
-      - name: Upload Debug APK Artifact
-        if: steps.debug_apk.outputs.debug_built == 'true'
+      - name: Upload Debug APK Artifact (only after tests & ABI verification pass)
+        if: steps.unit_tests.outcome == 'success' && steps.verify_debug_apk.outputs.debug_verified == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ia-gg-debug-apk
           path: dist-apk/IA-GG-debug.apk
           if-no-files-found: error
           retention-days: 30
-
-      - name: Run Unit & Robolectric Tests (strict — real failures surfaced)
-        id: unit_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build-logs
-          "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
 
       - name: Upload Test Reports & Build Logs
         if: always()
@@ -229,7 +297,7 @@ jobs:
 
       - name: Decode Release Keystore (optional — only when GitHub Secrets exist)
         id: signing
-        if: steps.debug_apk.outputs.debug_built == 'true'
+        if: steps.unit_tests.outcome == 'success' && steps.verify_debug_apk.outputs.debug_verified == 'true'
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -248,7 +316,7 @@ jobs:
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Signed Release APK (when release secrets exist)
+      - name: Build & Verify Signed Release APK (when release secrets exist)
         id: release_apk
         if: steps.signing.outputs.has_signing == 'true'
         shell: bash
@@ -260,10 +328,28 @@ jobs:
           mkdir -p dist-apk
           "$GRADLE_CMD" :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-release.log
           FIRST_REL=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1 || true)
-          if [ -n "$FIRST_REL" ] && [ -s "$FIRST_REL" ]; then
-            cp "$FIRST_REL" dist-apk/IA-GG-release.apk
+          if [ -z "$FIRST_REL" ] || [ ! -s "$FIRST_REL" ]; then
+            echo "::error::Release APK was not generated."
+            exit 1
           fi
-          ls -lh dist-apk/
+          cp "$FIRST_REL" dist-apk/IA-GG-release.apk
+          python3 - <<'PY'
+          import os, sys, zipfile
+          apk = "dist-apk/IA-GG-release.apk"
+          if os.path.getsize(apk) < 100_000:
+              sys.exit("Release APK too small")
+          with zipfile.ZipFile(apk, "r") as zf:
+              if zf.testzip() is not None:
+                  sys.exit("Corrupt zip entry inside Release APK")
+              names = set(zf.namelist())
+              native_libs = sorted(n for n in names if n.startswith("lib/") and n.endswith(".so"))
+              abis = sorted({n.split("/")[1] for n in native_libs if len(n.split("/")) >= 3})
+              if abis and "armeabi-v7a" not in abis:
+                  sys.exit(f"Release APK missing armeabi-v7a! Found ABIs: {abis}")
+          print("Release APK integrity & armeabi-v7a compatibility VERIFIED.")
+          PY
+          ls -lh dist-apk/IA-GG-release.apk
+          sha256sum dist-apk/IA-GG-release.apk
 
       - name: Upload Signed Release APK Artifact
         if: steps.release_apk.outcome == 'success'
@@ -271,32 +357,32 @@ jobs:
         with:
           name: ia-gg-release-apk
           path: dist-apk/IA-GG-release.apk
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
       - name: Write Build Summary
         if: always()
         shell: bash
         env:
-          DEBUG_BUILT: ${{ steps.debug_apk.outputs.debug_built }}
-          APK_BYTES: ${{ steps.debug_apk.outputs.apk_bytes }}
+          DEBUG_VERIFIED: ${{ steps.verify_debug_apk.outputs.debug_verified }}
+          APK_BYTES: ${{ steps.verify_debug_apk.outputs.apk_bytes }}
           TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
           HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
           RELEASE_OUTCOME: ${{ steps.release_apk.outcome }}
         run: |
           DEBUG_TXT="FALHOU"
-          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (${APK_BYTES} bytes) -> IA-GG-debug.apk"; fi
+          if [ "$DEBUG_VERIFIED" = "true" ]; then DEBUG_TXT="OK e verificado armeabi-v7a (${APK_BYTES} bytes) -> IA-GG-debug.apk"; fi
           TEST_TXT="Nao executado"
-          if [ "$TEST_OUTCOME" = "success" ]; then TEST_TXT="PASSOU"; elif [ "$TEST_OUTCOME" = "failure" ]; then TEST_TXT="FALHOU"; fi
+          if [ "$TEST_OUTCOME" = "success" ]; then TEST_TXT="PASSOU (gate cumprido antes do upload)"; elif [ "$TEST_OUTCOME" = "failure" ]; then TEST_TXT="FALHOU (upload bloqueado)"; fi
           RELEASE_TXT="Ignorado (sem Secrets de assinatura)"
-          if [ "$RELEASE_OUTCOME" = "success" ]; then RELEASE_TXT="OK -> IA-GG-release.apk"; elif [ "$HAS_SIGNING" = "true" ]; then RELEASE_TXT="FALHOU"; fi
+          if [ "$RELEASE_OUTCOME" = "success" ]; then RELEASE_TXT="OK e verificado armeabi-v7a -> IA-GG-release.apk"; elif [ "$HAS_SIGNING" = "true" ]; then RELEASE_TXT="FALHOU"; fi
           {
             echo "## Resumo da Compilacao - IA GG"
             echo ""
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
-            echo "| Debug APK | $DEBUG_TXT |"
             echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
+            echo "| Debug APK + armeabi-v7a | $DEBUG_TXT |"
             echo "| Release APK Assinado | $RELEASE_TXT |"
           } >> "$GITHUB_STEP_SUMMARY"
 

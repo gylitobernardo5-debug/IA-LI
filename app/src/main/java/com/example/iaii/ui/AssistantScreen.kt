@@ -1,6 +1,7 @@
 package com.example.iaii.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeOff
@@ -26,6 +28,8 @@ import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,10 +78,15 @@ fun AssistantScreen(
     onOpenSettings: () -> Unit,
     onInterruptSpeech: () -> Unit = {},
     onSelectChoiceOption: (ChoiceOption) -> Unit = {},
+    onOpenPrompt: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
+    onPauseTask: () -> Unit = {},
+    onResumeTask: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var typedCommand by remember { mutableStateOf("") }
     var screenPreview by remember { mutableStateOf<String?>(null) }
+    var menuExpanded by remember { mutableStateOf(false) }
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     val isListening = uiState.state == AssistantState.LISTENING
@@ -119,6 +128,103 @@ fun AssistantScreen(
                     state = uiState.state,
                     modifier = Modifier.testTag("assistant_state_pill")
                 )
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("assistant_more_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "Mais opções da IA GG",
+                            tint = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Ler ecrã agora") },
+                            onClick = {
+                                menuExpanded = false
+                                screenPreview = onReadScreenNow()
+                            },
+                            modifier = Modifier.testTag("menu_read_screen")
+                        )
+                        if (uiState.state == AssistantState.PAUSED) {
+                            DropdownMenuItem(
+                                text = { Text("Retomar tarefa") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onResumeTask()
+                                },
+                                modifier = Modifier.testTag("menu_resume_task")
+                            )
+                        } else if (isBusy) {
+                            DropdownMenuItem(
+                                text = { Text("Pausar tarefa") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPauseTask()
+                                },
+                                modifier = Modifier.testTag("menu_pause_task")
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Prompt personalizado") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenPrompt()
+                            },
+                            modifier = Modifier.testTag("menu_open_prompt")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Motores de IA e voz") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenEngines()
+                            },
+                            modifier = Modifier.testTag("menu_open_engines")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Diagnóstico") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenDiagnostics()
+                            },
+                            modifier = Modifier.testTag("menu_open_diagnostics")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Definições") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenSettings()
+                            },
+                            modifier = Modifier.testTag("menu_open_settings")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Limpar histórico") },
+                            onClick = {
+                                menuExpanded = false
+                                onClearHistory()
+                            },
+                            modifier = Modifier.testTag("menu_clear_history")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Paragem de emergência",
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onEmergencyStop()
+                            },
+                            modifier = Modifier.testTag("menu_emergency_stop")
+                        )
+                    }
+                }
             }
         }
 
