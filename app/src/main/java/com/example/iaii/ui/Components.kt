@@ -105,7 +105,8 @@ fun StatusPill(
             MaterialTheme.colorScheme.secondary
         )
         AssistantState.PLANNING, AssistantState.EXECUTING, AssistantState.RECOVERING,
-        AssistantState.AWAITING_CHOICE, AssistantState.AWAITING_AUTHORIZATION -> Triple(
+        AssistantState.AWAITING_CHOICE, AssistantState.AWAITING_AUTHORIZATION,
+        AssistantState.PAUSED -> Triple(
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer,
             MaterialTheme.colorScheme.tertiary
@@ -115,7 +116,7 @@ fun StatusPill(
             MaterialTheme.colorScheme.onErrorContainer,
             MaterialTheme.colorScheme.error
         )
-        AssistantState.OFF -> Triple(
+        AssistantState.OFF, AssistantState.CANCELLED -> Triple(
             MaterialTheme.colorScheme.surfaceVariant,
             MaterialTheme.colorScheme.onSurfaceVariant,
             MaterialTheme.colorScheme.onSurfaceVariant

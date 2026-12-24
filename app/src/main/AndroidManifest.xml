@@ -81,7 +81,7 @@
             android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Controlo flutuante estático do assistente de voz IA Ii com paragem de emergência." />
+                android:value="Controlo flutuante estático do assistente de voz IA GG com paragem de emergência." />
         </service>
 
         <!-- Atualização automática do índice de aplicações ao instalar/remover pacotes -->

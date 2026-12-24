@@ -1,4 +1,4 @@
-name: Build APK (IA Ii)
+name: Build APK (IA GG)
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publicar GitHub Release com os APKs gerados"
+        description: "Publicar GitHub Release com os APKs da IA GG"
         required: false
         default: false
         type: boolean
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-apk-${{ github.ref }}
+  group: build-apk-ia-gg-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -28,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build, Test & Verify IA Ii APK
+    name: Build, Test & Verify IA GG APK
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -178,7 +178,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build-logs
+          mkdir -p build-logs dist-apk
           "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
 
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
@@ -191,18 +191,19 @@ jobs:
             echo "::error::APK gerado é demasiado pequeno (${APK_BYTES} bytes)."
             exit 1
           fi
+          cp "$APK_PATH" dist-apk/IA-GG-debug.apk
           echo "debug_built=true" >> "$GITHUB_OUTPUT"
           echo "apk_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
-          echo "Debug APK verificado (${APK_BYTES} bytes):"
-          ls -lh "$APK_PATH"
-          sha256sum "$APK_PATH"
+          echo "Debug APK IA GG verificado (${APK_BYTES} bytes):"
+          ls -lh dist-apk/IA-GG-debug.apk
+          sha256sum dist-apk/IA-GG-debug.apk
 
       - name: Upload Debug APK Artifact
         if: steps.debug_apk.outputs.debug_built == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ia-ii-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ia-gg-debug-apk
+          path: dist-apk/IA-GG-debug.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -218,7 +219,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ia-ii-reports-and-logs
+          name: ia-gg-reports-and-logs
           path: |
             build-logs/
             app/build/reports/tests/testDebugUnitTest/
@@ -256,15 +257,20 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          mkdir -p dist-apk
           "$GRADLE_CMD" :app:assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-release.log
-          ls -lh app/build/outputs/apk/release/*.apk
+          FIRST_REL=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1 || true)
+          if [ -n "$FIRST_REL" ] && [ -s "$FIRST_REL" ]; then
+            cp "$FIRST_REL" dist-apk/IA-GG-release.apk
+          fi
+          ls -lh dist-apk/
 
       - name: Upload Signed Release APK Artifact
         if: steps.release_apk.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ia-ii-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: ia-gg-release-apk
+          path: dist-apk/IA-GG-release.apk
           if-no-files-found: ignore
           retention-days: 30
 
@@ -279,13 +285,13 @@ jobs:
           RELEASE_OUTCOME: ${{ steps.release_apk.outcome }}
         run: |
           DEBUG_TXT="FALHOU"
-          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (${APK_BYTES} bytes)"; fi
+          if [ "$DEBUG_BUILT" = "true" ]; then DEBUG_TXT="OK (${APK_BYTES} bytes) -> IA-GG-debug.apk"; fi
           TEST_TXT="Nao executado"
           if [ "$TEST_OUTCOME" = "success" ]; then TEST_TXT="PASSOU"; elif [ "$TEST_OUTCOME" = "failure" ]; then TEST_TXT="FALHOU"; fi
           RELEASE_TXT="Ignorado (sem Secrets de assinatura)"
-          if [ "$RELEASE_OUTCOME" = "success" ]; then RELEASE_TXT="OK"; elif [ "$HAS_SIGNING" = "true" ]; then RELEASE_TXT="FALHOU"; fi
+          if [ "$RELEASE_OUTCOME" = "success" ]; then RELEASE_TXT="OK -> IA-GG-release.apk"; elif [ "$HAS_SIGNING" = "true" ]; then RELEASE_TXT="FALHOU"; fi
           {
-            echo "## Resumo da Compilacao - IA Ii"
+            echo "## Resumo da Compilacao - IA GG"
             echo ""
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
@@ -295,7 +301,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    name: Publish GitHub Release
+    name: Publish GitHub Release (IA GG)
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-latest
@@ -305,7 +311,7 @@ jobs:
       - name: Download Built APKs
         uses: actions/download-artifact@v4
         with:
-          pattern: ia-ii-*-apk
+          pattern: ia-gg-*-apk
           path: release-apks
           merge-multiple: true
 

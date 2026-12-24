@@ -8,6 +8,8 @@ import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
 import com.example.iaii.execution.ChoiceOption
+import com.example.iaii.execution.TaskState
+import com.example.iaii.execution.TaskStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -40,7 +42,10 @@ class SmartWorkflows(
     suspend fun runPlayStoreInstall(
         appName: String,
         onStatus: (String) -> Unit,
-        onNarrate: (String) -> Unit = {}
+        onNarrate: (String) -> Unit = {},
+        autoSelectFirst: Boolean = false,
+        stateMachine: TaskStateMachine? = null,
+        isPausedProvider: () -> Boolean = { false }
     ): WorkflowOutcome {
         val cleanName = appName.trim()
         if (cleanName.isEmpty()) {
@@ -50,8 +55,15 @@ class SmartWorkflows(
         val service = serviceProvider()
             ?: return WorkflowOutcome(false, "Ativa o Serviço de Acessibilidade para procurar e instalar na Play Store.")
 
-        val initialPkg = service.captureCurrentSnapshot()?.packageName.orEmpty()
-        if (!initialPkg.equals(PLAY_STORE_PACKAGE, ignoreCase = true)) {
+        awaitIfPaused(isPausedProvider, onStatus)
+
+        val currentSnap = service.captureCurrentSnapshot()
+        val initialPkg = currentSnap?.packageName.orEmpty()
+        val alreadyOpen = initialPkg.equals(PLAY_STORE_PACKAGE, ignoreCase = true) ||
+            stateMachine?.context?.shouldSkipOpenApp(initialPkg) == true
+
+        if (!alreadyOpen) {
+            stateMachine?.transition(TaskState.OPENING_APP, "A abrir a Google Play Store")
             val openMsg = "Está bem, vou abrir a Play Store."
             onStatus(openMsg)
             onNarrate(openMsg)
@@ -59,15 +71,18 @@ class SmartWorkflows(
             if (!launched) {
                 return WorkflowOutcome(false, "Não foi possível abrir a Google Play Store neste dispositivo.")
             }
+            stateMachine?.transition(TaskState.WAITING_APP, "A aguardar Play Store em primeiro plano")
         } else {
             onStatus("A Play Store já está aberta.")
         }
+
+        awaitIfPaused(isPausedProvider, onStatus)
 
         val openedSnap = waitForPhase(
             service = service,
             expectedPackagePart = PLAY_STORE_PACKAGE,
             accepted = setOf(ScreenPhase.APP_OPEN, ScreenPhase.SEARCH_READY, ScreenPhase.RESULTS_READY, ScreenPhase.BLOCKED_OR_ERROR),
-            timeoutMs = 7000L
+            timeoutMs = 10_000L
         )
         if (openedSnap == null || !openedSnap.packageName.contains(PLAY_STORE_PACKAGE, ignoreCase = true)) {
             return WorkflowOutcome(
@@ -75,6 +90,9 @@ class SmartWorkflows(
                 "Tentei abrir a Play Store, mas não consegui confirmar que abriu. Verifica se o ecrã está desbloqueado."
             )
         }
+        // Confirma formalmente que a Play Store está aberta: a partir daqui o motor nunca volta a procurar "Play Store".
+        stateMachine?.confirmAppOpen("Play Store", openedSnap.packageName)
+
         if (ScreenStateAnalyzer.analyze(openedSnap, PLAY_STORE_PACKAGE) == ScreenPhase.BLOCKED_OR_ERROR) {
             return WorkflowOutcome(
                 false,
@@ -82,16 +100,20 @@ class SmartWorkflows(
             )
         }
 
-        val enteredMsg = "Já entrei na Play Store. Vou pesquisar $cleanName."
+        val enteredMsg = "Já entrei. Vou pesquisar $cleanName."
         onStatus(enteredMsg)
         onNarrate(enteredMsg)
 
+        awaitIfPaused(isPausedProvider, onStatus)
+
         // Passo 2: abrir o campo de pesquisa (tenta lupa, separador Pesquisa ou barra de pesquisa).
+        stateMachine?.transition(TaskState.SEARCHING, "A localizar campo de pesquisa para $cleanName")
         var editableReady = service.captureCurrentSnapshot()?.elements?.any { it.isEditable } == true
         var attempt = 0
         var unchangedClicks = 0
         var prevFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
         while (!editableReady && attempt < 4 && currentCoroutineContext().isActive) {
+            awaitIfPaused(isPausedProvider, onStatus)
             attempt++
             val clickedSearch = service.findAndClickSearch() ||
                 service.findAndClickWithFallback("Pesquisa") ||
@@ -100,7 +122,7 @@ class SmartWorkflows(
                 service.findAndClickWithFallback("Pesquisar apps e jogos") ||
                 service.findAndClickWithFallback("Search apps & games") ||
                 service.findAndClickWithFallback("Search apps")
-            val snap = waitForChangeOrEditable(service, prevFp, timeoutMs = if (clickedSearch) 1400L else 600L)
+            val snap = waitForChangeOrEditable(service, prevFp, timeoutMs = if (clickedSearch) 1600L else 700L)
             editableReady = snap?.elements?.any { it.isEditable } == true
             val newFp = snap?.fingerprint.orEmpty()
             if (!editableReady && newFp == prevFp && clickedSearch) {
@@ -114,9 +136,11 @@ class SmartWorkflows(
         if (!editableReady) {
             return WorkflowOutcome(
                 false,
-                "Abri a Play Store, mas não encontrei o campo de pesquisa acessível. Confirma se a Play Store está desbloqueada e sem diálogos abertos."
+                "A Play Store está aberta, mas não encontrei o campo de pesquisa acessível. Confirma se não há diálogos abertos."
             )
         }
+
+        awaitIfPaused(isPausedProvider, onStatus)
 
         // Passo 3: escrever o nome da aplicação e submeter pesquisa.
         onStatus("A pesquisar \"$cleanName\"...")
@@ -130,15 +154,16 @@ class SmartWorkflows(
         if (!submitted) {
             service.findAndClickWithFallback(cleanName)
         }
+        stateMachine?.confirmSearchSubmitted(cleanName)
 
-        // Esperar ativamente pelos resultados reais (sem espera cega fixa).
-        onStatus("A aguardar os resultados da Play Store...")
+        // Esperar ativamente pelos resultados reais (sem rolar prematuramente enquanto carrega).
+        onStatus("Estou à espera dos resultados da Play Store...")
         val resultSnap = waitForPhase(
             service = service,
             expectedPackagePart = PLAY_STORE_PACKAGE,
             accepted = setOf(ScreenPhase.RESULTS_READY, ScreenPhase.ACTION_COMPLETED, ScreenPhase.BLOCKED_OR_ERROR),
             lastQuery = cleanName,
-            timeoutMs = 7000L
+            timeoutMs = 12_000L
         )
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
             return WorkflowOutcome(false, "Os resultados da Play Store não ficaram disponíveis.")
@@ -150,22 +175,30 @@ class SmartWorkflows(
             (service.findInstallButton() != null || detectPlayStoreInstallStatus(resultSnap) != InstallStatus.UNKNOWN)
 
         if (!alreadyOnDetail) {
+            stateMachine?.transition(TaskState.READING_RESULTS, "A ler resultados reais")
             var matches = findTopPlayStoreMatches(resultSnap, cleanName, maxCount = 4)
+            if (matches.isEmpty() && ScreenStateAnalyzer.analyze(resultSnap, PLAY_STORE_PACKAGE, cleanName) == ScreenPhase.LOADING) {
+                delay(1200L)
+                val reloadedSnap = service.captureCurrentSnapshot()
+                matches = reloadedSnap?.let { findTopPlayStoreMatches(it, cleanName, maxCount = 4) }.orEmpty()
+            }
             if (matches.isEmpty()) {
                 service.scroll("down")
-                delay(550L)
+                delay(650L)
                 val scrolledSnap = service.captureCurrentSnapshot()
                 matches = scrolledSnap?.let { findTopPlayStoreMatches(it, cleanName, maxCount = 4) }.orEmpty()
             }
             if (matches.isEmpty()) {
                 return WorkflowOutcome(
                     false,
-                    "Não encontrei um resultado correspondente a \"$cleanName\" na Play Store."
+                    "Já estou na Play Store e pesquisei \"$cleanName\", mas não encontrei um resultado correspondente no ecrã."
                 )
             }
 
-            // Se houver múltiplas versões reais no ecrã, lê os nomes reais numerados e aguarda escolha por voz!
-            if (matches.size >= 2) {
+            stateMachine?.confirmResultsFound(matches.map { it.displayLabel.take(64) })
+
+            // Se houver múltiplas versões reais e o utilizador NÃO pediu "o primeiro", lê os nomes reais numerados e aguarda escolha.
+            if (matches.size >= 2 && !autoSelectFirst) {
                 val options = matches.mapIndexed { idx, el ->
                     ChoiceOption(
                         index = idx + 1,
@@ -176,12 +209,13 @@ class SmartWorkflows(
                         boundsBottom = el.bounds.bottom
                     )
                 }
+                stateMachine?.transition(TaskState.WAITING_USER_CHOICE, "A aguardar escolha do utilizador")
                 val readOut = buildString {
-                    append("Encontrei ${options.size} resultados. Vou ler os nomes. ")
+                    append("Encontrei ${options.size} resultados. ")
                     options.forEach { opt ->
                         append("Número ${opt.index}: ${opt.label}. ")
                     }
-                    append("Qual pretendes?")
+                    append("Qual queres instalar?")
                 }
                 return WorkflowOutcome(
                     success = true,
@@ -191,30 +225,42 @@ class SmartWorkflows(
             }
 
             val bestResult = matches.first()
+            stateMachine?.confirmUserChoice(bestResult.displayLabel.take(64))
             onStatus("A abrir a página de \"${bestResult.displayLabel.take(40)}\"...")
             val beforeClickFp = service.captureCurrentSnapshot()?.fingerprint.orEmpty()
             if (!service.findAndClickWithFallback(bestResult.displayLabel)) {
                 service.clickElementBounds(bestResult.bounds)
             }
-            pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 4500L)
+            pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 5500L)
             if (pageSnap == null || pageSnap.fingerprint == beforeClickFp) {
                 service.clickElementBounds(bestResult.bounds)
-                pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 3000L)
+                pageSnap = waitForChangeOrEditable(service, beforeClickFp, timeoutMs = 3500L)
             }
         }
 
-        return installFromCurrentPlayStoreDetail(service, cleanName, pageSnap, onStatus, onNarrate)
+        return installFromCurrentPlayStoreDetail(
+            service = service,
+            cleanName = cleanName,
+            pageSnap = pageSnap,
+            onStatus = onStatus,
+            onNarrate = onNarrate,
+            stateMachine = stateMachine,
+            isPausedProvider = isPausedProvider
+        )
     }
 
     suspend fun selectAndInstallPlayStoreOption(
         option: ChoiceOption,
         appQuery: String,
         onStatus: (String) -> Unit,
-        onNarrate: (String) -> Unit = {}
+        onNarrate: (String) -> Unit = {},
+        stateMachine: TaskStateMachine? = null,
+        isPausedProvider: () -> Boolean = { false }
     ): WorkflowOutcome {
         val service = serviceProvider()
             ?: return WorkflowOutcome(false, "O Serviço de Acessibilidade não está ativo para selecionar a opção.")
 
+        stateMachine?.confirmUserChoice(option.label)
         val selectMsg = "Está bem, vou selecionar o número ${option.index}: ${option.label}."
         onStatus(selectMsg)
         onNarrate(selectMsg)
@@ -225,8 +271,51 @@ class SmartWorkflows(
         if (!clicked) {
             return WorkflowOutcome(false, "Não consegui clicar na opção \"${option.label}\" no ecrã atual.")
         }
-        val pageSnap = waitForChangeOrEditable(service, beforeFp, timeoutMs = 4500L)
-        return installFromCurrentPlayStoreDetail(service, option.label.ifBlank { appQuery }, pageSnap, onStatus, onNarrate)
+        val pageSnap = waitForChangeOrEditable(service, beforeFp, timeoutMs = 5500L)
+        return installFromCurrentPlayStoreDetail(
+            service = service,
+            cleanName = option.label.ifBlank { appQuery },
+            pageSnap = pageSnap,
+            onStatus = onStatus,
+            onNarrate = onNarrate,
+            stateMachine = stateMachine,
+            isPausedProvider = isPausedProvider
+        )
+    }
+
+    /**
+     * Tenta cancelar uma transferência/instalação ativa na Play Store quando o sistema apresenta o botão Cancelar.
+     */
+    fun hasActivePlayStoreCancelButton(): Boolean {
+        val service = serviceProvider() ?: return false
+        val snap = service.captureCurrentSnapshot() ?: return false
+        if (!snap.packageName.contains(PLAY_STORE_PACKAGE, ignoreCase = true)) return false
+        return snap.elements.any { el ->
+            val label = ScreenElement.normalizeToken("${el.text} ${el.contentDescription}")
+            el.isClickable && (label == "cancelar" || label == "cancel" || label.startsWith("cancelar "))
+        }
+    }
+
+    suspend fun cancelActivePlayStoreInstall(): Boolean {
+        val service = serviceProvider() ?: return false
+        val snap = service.captureCurrentSnapshot() ?: return false
+        if (!snap.packageName.contains(PLAY_STORE_PACKAGE, ignoreCase = true)) return false
+        val cancelEl = snap.elements.firstOrNull { el ->
+            val label = ScreenElement.normalizeToken("${el.text} ${el.contentDescription}")
+            el.isClickable && (label == "cancelar" || label == "cancel" || label.startsWith("cancelar "))
+        } ?: return false
+        return service.clickElementBounds(cancelEl.bounds)
+    }
+
+    private suspend fun awaitIfPaused(isPausedProvider: () -> Boolean, onStatus: (String) -> Unit) {
+        var announced = false
+        while (isPausedProvider() && currentCoroutineContext().isActive) {
+            if (!announced) {
+                onStatus("Tarefa em pausa. Diz \"GG, continua\" para retomar.")
+                announced = true
+            }
+            delay(300L)
+        }
     }
 
     private suspend fun installFromCurrentPlayStoreDetail(
@@ -234,15 +323,21 @@ class SmartWorkflows(
         cleanName: String,
         pageSnap: ScreenSnapshot?,
         onStatus: (String) -> Unit,
-        onNarrate: (String) -> Unit
+        onNarrate: (String) -> Unit,
+        stateMachine: TaskStateMachine? = null,
+        isPausedProvider: () -> Boolean = { false }
     ): WorkflowOutcome {
         val initialStatus = detectPlayStoreInstallStatus(pageSnap)
         if (initialStatus == InstallStatus.INSTALLED) {
-            return WorkflowOutcome(true, "\"$cleanName\" já está instalado. Queres abrir o jogo ou continuar a conversar?")
+            return WorkflowOutcome(true, "$cleanName já está instalado. Queres abrir o jogo ou continuar a conversar?")
         }
         if (initialStatus == InstallStatus.IN_PROGRESS) {
+            stateMachine?.confirmInstallStarted(cleanName)
             return WorkflowOutcome(true, "A transferência/instalação de \"$cleanName\" já está em curso.")
         }
+
+        awaitIfPaused(isPausedProvider, onStatus)
+        stateMachine?.transition(TaskState.EXECUTING_ACTION, "A localizar botão Instalar")
 
         var installBtn = service.findInstallButton()
         var scrollTries = 0
@@ -267,26 +362,32 @@ class SmartWorkflows(
             return WorkflowOutcome(false, "Não foi possível carregar no botão Instalar de \"$cleanName\".")
         }
 
+        stateMachine?.confirmInstallStarted(cleanName)
         onStatus("A instalação começou. A acompanhar o progresso...")
         onNarrate("A instalação começou.")
         var verifiedStatus = InstallStatus.UNKNOWN
         var sawInProgress = false
         var lastPercent = ""
+        var lastProgressChangeMs = System.currentTimeMillis()
         val monitorStartMs = System.currentTimeMillis()
-        val maxMonitorMs = 90_000L
-        val maxUnknownWaitMs = 9_000L
+        val maxMonitorMs = 300_000L // até 5 min adaptativos para downloads lentos
+        val maxNoProgressStallMs = 45_000L
+        val maxUnknownWaitMs = 12_000L
 
         while (currentCoroutineContext().isActive) {
-            delay(1400L)
+            awaitIfPaused(isPausedProvider, onStatus)
+            delay(1500L)
             val snap = service.captureCurrentSnapshot()
             verifiedStatus = detectPlayStoreInstallStatus(snap)
-            val elapsedMs = System.currentTimeMillis() - monitorStartMs
+            val nowMs = System.currentTimeMillis()
+            val elapsedMs = nowMs - monitorStartMs
 
             if (verifiedStatus == InstallStatus.INSTALLED) {
                 break
             }
 
             if (hasPlayStoreUserInterventionDialog(snap)) {
+                stateMachine?.transition(TaskState.WAITING_SYSTEM_CONFIRMATION, "Play Store aguarda confirmação")
                 return WorkflowOutcome(
                     true,
                     "Carreguei em Instalar para \"$cleanName\", mas a Play Store pediu confirmação ou autenticação no ecrã."
@@ -298,11 +399,12 @@ class SmartWorkflows(
                 val pct = extractDownloadProgress(snap)
                 if (pct.isNotBlank() && pct != lastPercent) {
                     lastPercent = pct
+                    lastProgressChangeMs = nowMs
                     onStatus("A transferir/instalar \"$cleanName\" ($pct)...")
                 } else if (pct.isBlank()) {
                     onStatus("A transferir/instalar \"$cleanName\"...")
                 }
-                if (elapsedMs >= maxMonitorMs) break
+                if (elapsedMs >= maxMonitorMs || (nowMs - lastProgressChangeMs) >= maxNoProgressStallMs) break
             } else if (!sawInProgress && elapsedMs >= maxUnknownWaitMs) {
                 break
             } else if (sawInProgress && elapsedMs >= maxMonitorMs) {
@@ -313,7 +415,7 @@ class SmartWorkflows(
         return when (verifiedStatus) {
             InstallStatus.INSTALLED -> WorkflowOutcome(
                 true,
-                "Já está instalado. Queres abrir o jogo ou continuar a conversar?"
+                "$cleanName já está instalado. Queres abrir o jogo ou continuar a conversar?"
             )
             InstallStatus.IN_PROGRESS -> WorkflowOutcome(
                 true,
@@ -898,12 +1000,19 @@ class SmartWorkflows(
 
         fun isEmergencyStopPhrase(raw: String): Boolean {
             val norm = ScreenElement.normalizeToken(raw)
+                .replace(Regex("""[.,!?;:()\[\]{}"'«»\-–—]+"""), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
             val exactTriggers = setOf(
                 "para", "parar", "stop", "chega", "basta", "cancela", "cancelar",
                 "interrompe", "interromper", "para tudo", "parar tudo", "para os videos",
-                "parar videos", "para o loop", "parar agora"
+                "parar videos", "para o loop", "parar agora", "cancela tudo", "cancelar tudo"
             )
-            return norm in exactTriggers || norm.startsWith("para de passar") || norm.startsWith("parar de passar")
+            return norm in exactTriggers ||
+                norm.startsWith("para de passar") ||
+                norm.startsWith("parar de passar") ||
+                norm.startsWith("cancela ") ||
+                norm.startsWith("cancelar ")
         }
 
         /**

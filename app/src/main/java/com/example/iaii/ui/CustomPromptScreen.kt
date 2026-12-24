@@ -108,7 +108,7 @@ fun CustomPromptScreen(
                 OutlinedTextField(
                     value = draftText,
                     onValueChange = { draftText = it },
-                    label = { Text("Instruções personalizadas para a IA Ii") },
+                    label = { Text("Instruções personalizadas para a IA GG") },
                     placeholder = { Text(PromptBuilder.DEFAULT_CUSTOM_PROMPT) },
                     minLines = 8,
                     maxLines = 20,

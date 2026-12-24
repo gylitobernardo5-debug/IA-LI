@@ -79,7 +79,7 @@ class DiagnosticsManager(private val context: Context) {
                 detail = if (accessibilityActive) {
                     "Ligado em modo árvore acessível (canTakeScreenshot=false)."
                 } else {
-                    "Ative em Definições > Acessibilidade > IA Ii."
+                    "Ative em Definições > Acessibilidade > IA GG."
                 },
                 health = if (accessibilityActive) CheckHealth.OK else CheckHealth.WARNING
             ),

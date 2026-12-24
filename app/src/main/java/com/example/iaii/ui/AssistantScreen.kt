@@ -88,7 +88,8 @@ fun AssistantScreen(
         AssistantState.PLANNING,
         AssistantState.EXECUTING,
         AssistantState.VERIFYING,
-        AssistantState.RECOVERING
+        AssistantState.RECOVERING,
+        AssistantState.PAUSED
     )
 
     LazyColumn(
@@ -104,7 +105,7 @@ fun AssistantScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "IA Ii",
+                        text = "IA GG",
                         style = MaterialTheme.typography.displaySmall,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -173,6 +174,14 @@ fun AssistantScreen(
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.testTag("assistant_status_message")
                 )
+                if (uiState.activeTaskSummary.isNotBlank()) {
+                    Text(
+                        text = "Etapa: ${uiState.activeTaskSummary}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("active_task_summary")
+                    )
+                }
                 if (uiState.lastTranscript.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),

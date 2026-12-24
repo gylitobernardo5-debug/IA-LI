@@ -38,9 +38,9 @@ class IaIiRobolectricTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `app name matches IA Ii`() {
+    fun `app name matches IA GG`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("IA Ii", context.getString(R.string.app_name))
+        assertEquals("IA GG", context.getString(R.string.app_name))
     }
 
     @Test

@@ -8,12 +8,15 @@ import com.example.iaii.execution.PlannedAction
 
 sealed interface ResolvedIntent {
     data object EmergencyStop : ResolvedIntent
+    data object CancelInstallOrTask : ResolvedIntent
+    data object PauseTask : ResolvedIntent
+    data object ResumeTask : ResolvedIntent
     data object StopListening : ResolvedIntent
     data object InterruptSpeech : ResolvedIntent
     data class SmallTalkOrQuestion(val rawText: String, val quickLocalReply: String) : ResolvedIntent
     data class OpenApp(val appName: String) : ResolvedIntent
     data class AmbiguousApp(val spokenName: String, val suggestion: String) : ResolvedIntent
-    data class PlayStoreInstall(val appName: String) : ResolvedIntent
+    data class PlayStoreInstall(val appName: String, val autoSelectFirst: Boolean = false) : ResolvedIntent
     data class SearchInApp(
         val appName: String,
         val query: String,
@@ -31,17 +34,34 @@ sealed interface ResolvedIntent {
     data object DelegateToAi : ResolvedIntent
 }
 
+sealed interface ChoiceResolution {
+    data class Selected(val option: ChoiceOption) : ChoiceResolution
+    data object RejectNone : ChoiceResolution
+    data object SearchAnother : ChoiceResolution
+    data object Cancel : ChoiceResolution
+    data object Unmatched : ChoiceResolution
+}
+
 /**
- * Compreensão natural determinística para Português de Moçambique, informal,
+ * Compreensão natural determinística da IA GG para Português de Moçambique, informal,
  * europeu e brasileiro, incluindo variações fonéticas e sotaques comuns.
- * Distingue claramente conversa normal de comandos de execução e resolve escolhas
- * numeradas por voz (ex.: "O clássico, número um").
+ * Reconhece o nome GG como referência ao próprio assistente (nunca uma app),
+ * separa conversa/perguntas de execução e resolve pausas, retomas, cancelamentos e escolhas.
  */
 object IntentUnderstanding {
 
+    private val wakePrefixRegex = Regex(
+        """^\s*(?:(?:ola|olá|oi|ei|hey|ok)\s+)?(?:ia\s+gg|gg|gege|gêgê)(?:\s*[,.:!;\-–]+\s*|\s+)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val wakeOnlyRegex = Regex(
+        """^\s*(?:(?:ola|olá|oi|ei|hey|ok)\s+)?(?:ia\s+gg|gg|gege|gêgê)\s*[,.!?]*\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val phoneticReplacements = listOf(
         Regex("""\b(plasytory|playstory|pleystore|pleystori|plei\s*store|plaistore|play\s*stori|play\s*story)\b""", RegexOption.IGNORE_CASE) to "play store",
-        Regex("""\b(youtobe|iutubi|utube|yutube|you\s*tub)\b""", RegexOption.IGNORE_CASE) to "youtube",
+        Regex("""\b(iutube|youtobe|iutubi|utube|yutube|you\s*tub)\b""", RegexOption.IGNORE_CASE) to "youtube",
         Regex("""\b(gemenai|gemeni|geminai|jemini|jiminai)\b""", RegexOption.IGNORE_CASE) to "gemini",
         Regex("""\b(whatsap|watsap|watzap|uatsap|zap\s*zap)\b""", RegexOption.IGNORE_CASE) to "whatsapp",
         Regex("""\b(feice|facebok|feicebuk|fecebook)\b""", RegexOption.IGNORE_CASE) to "facebook",
@@ -84,23 +104,60 @@ object IntentUnderstanding {
         "interrompe a fala", "interromper fala", "chega de falar"
     )
 
+    private val pauseTriggers = listOf(
+        "espera um pouco", "espera ai", "espera um segundo", "aguarda um pouco",
+        "pausa", "pausar", "pausa isso", "pausa a tarefa", "fica em espera", "para um pouco"
+    )
+
+    private val resumeTriggers = listOf(
+        "continua", "continuar", "retoma", "retomar", "podes continuar",
+        "pode continuar", "prossegue", "prosseguir", "segue em frente", "retoma a tarefa"
+    )
+
+    private val cancelTaskTriggers = listOf(
+        "cancela isso", "cancelar isso", "cancela a instalacao", "cancelar a instalacao",
+        "cancela instalacao", "cancela a tarefa", "cancelar a tarefa", "nao facas isso",
+        "nao faz isso", "desiste disso", "aborta", "abortar", "esquece isso"
+    )
+
     private val installVerbs = listOf("baixa", "baixar", "descarrega", "descarregar", "instala", "instalar", "download", "obtem", "obter")
     private val openVerbs = listOf("abre", "abrir", "entra", "entrar", "vai", "ir", "lanca", "lancar", "inicia", "iniciar")
     private val searchVerbs = listOf("pesquisa", "pesquisar", "procura", "procurar", "busca", "buscar", "encontra", "encontrar", "mete", "coloca", "poe", "toca", "mostra")
     private val openFirstRegex = Regex(
-        """\b(?:e\s+)?(?:clica|clicar|abre|abrir|toca|tocar|reproduz|reproduzir|entra|entrar)\s+(?:no|na|em)?\s*(?:o|a)?\s*(?:primeiro|1\.?º|1o)\s*(?:resultado|video|short|shorts|opcao|item)?\b""",
+        """\b(?:e\s+)?(?:clica|clicar|abre|abrir|toca|tocar|reproduz|reproduzir|entra|entrar|escolhe|escolher|seleciona|selecionar)\s+(?:no|na|em)?\s*(?:o|a)?\s*(?:primeiro|1\.?º|1o)\s*(?:resultado|video|short|shorts|opcao|item)?\b""",
         RegexOption.IGNORE_CASE
     )
     private val converseTriggerRegex = Regex(
         """\b(?:conversa|conversar|fala|falar|bate\s*papo|dialoga|dialogar|troca\s+ideias)\s+(?:com\s+(?:ele|ela|o\s+gemini|gemini|o\s+chatgpt|chatgpt|a\s+ia)|na\s+app|la)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val informationalQuestionRegex = Regex(
+        """^\s*(?:como\s+funciona|o\s+que\s+e|o\s+que\s+sao|para\s+que\s+serve|explica|explica-me|diz-me\s+como|qual\s+a\s+diferenca|porque|por\s+que|fala-me\s+sobre)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Indica se o utilizador chamou diretamente o assistente pelo nome GG / IA GG.
+     */
+    fun isAddressedToGg(raw: String): Boolean {
+        return wakeOnlyRegex.matches(raw) || wakePrefixRegex.containsMatchIn(raw)
+    }
+
+    /**
+     * Remove o vocativo inicial "GG", "IA GG", "Ei GG" para interpretar a intenção real.
+     */
+    fun stripWakeName(raw: String): String {
+        val trimmed = raw.trim()
+        if (wakeOnlyRegex.matches(trimmed)) return ""
+        return wakePrefixRegex.replaceFirst(trimmed, "").trim()
+    }
 
     /**
      * Normaliza texto e corrige variações fonéticas comuns em português informal/sotaques.
      */
     fun normalizeWithPhonetics(raw: String): String {
         var norm = ScreenElement.normalizeToken(raw)
+            .replace(Regex("""[.,!?;:()\[\]{}"'«»\-–—]+"""), " ")
         phoneticReplacements.forEach { (regex, replacement) ->
             norm = regex.replace(norm, replacement)
         }
@@ -111,11 +168,24 @@ object IntentUnderstanding {
         val trimmed = rawCommand.trim()
         if (trimmed.isEmpty()) return ResolvedIntent.DelegateToAi
 
-        val norm = normalizeWithPhonetics(trimmed)
+        // Se o utilizador disse apenas "GG", "Olá GG" ou "IA GG"
+        if (wakeOnlyRegex.matches(trimmed)) {
+            return ResolvedIntent.SmallTalkOrQuestion(
+                trimmed,
+                "Estou aqui! Em que posso ajudar ou sobre o que queres conversar?"
+            )
+        }
 
-        // 1. Prioridade máxima: paragem imediata
-        if (SmartWorkflows.isEmergencyStopPhrase(trimmed)) {
+        // Retira o vocativo "GG," / "IA GG," sem perder o resto do pedido.
+        val body = stripWakeName(trimmed).ifBlank { trimmed }
+        val norm = normalizeWithPhonetics(body)
+
+        // 1. Prioridade máxima: paragem imediata ou cancelamento de instalação/tarefa
+        if (SmartWorkflows.isEmergencyStopPhrase(body) || SmartWorkflows.isEmergencyStopPhrase(trimmed)) {
             return ResolvedIntent.EmergencyStop
+        }
+        if (cancelTaskTriggers.any { norm == it || norm.startsWith(it) || norm.contains(it) }) {
+            return ResolvedIntent.CancelInstallOrTask
         }
 
         // 2. Interromper apenas a fala atual da IA (sessão continua ativa)
@@ -128,31 +198,39 @@ object IntentUnderstanding {
             return ResolvedIntent.StopListening
         }
 
-        // 4. Conversa normal / saudação (nunca abre aplicações!)
-        detectSmallTalk(norm)?.let { quickReply ->
+        // 4. Pausa e retoma de tarefa em execução
+        if (pauseTriggers.any { norm == it || norm.startsWith(it) }) {
+            return ResolvedIntent.PauseTask
+        }
+        if (resumeTriggers.any { norm == it || norm.startsWith(it) }) {
+            return ResolvedIntent.ResumeTask
+        }
+
+        // 5. Perguntas informativas e conversa normal (NUNCA abrem aplicações!)
+        detectInformationalOrSmallTalk(norm, body)?.let { quickReply ->
             return ResolvedIntent.SmallTalkOrQuestion(trimmed, quickReply)
         }
 
-        // 5. Play Store: instalar/baixar app ("Vai à Play Store, procura Mini Militia, baixa e instala")
-        extractPlayStoreInstallTarget(trimmed, norm)?.let { appName ->
-            if (appName.isNotBlank()) {
-                return ResolvedIntent.PlayStoreInstall(appName)
+        // 6. Play Store: instalar/baixar app ("Vai na Play Store e instala Mini Militia")
+        extractPlayStoreInstallTarget(body, norm)?.let { (appName, autoFirst) ->
+            if (appName.isNotBlank() && !isAssistantSelfName(appName)) {
+                return ResolvedIntent.PlayStoreInstall(appName, autoSelectFirst = autoFirst)
             }
         }
 
-        // 6. Conversar com outra app de IA ("Abre o Gemini e conversa com ele")
+        // 7. Conversar com outra app de IA ("Abre o Gemini e conversa com ele")
         extractConverseWithAiApp(norm)?.let { appName ->
             return ResolvedIntent.ConverseWithAiApp(appName)
         }
 
-        // 7. Facebook gostos automáticos
+        // 8. Facebook gostos automáticos
         if ((norm.contains("facebook") || norm.contains("feed") || norm.contains("publicac")) &&
             (norm.contains("gosto") || norm.contains("gostar") || norm.contains("like") || norm.contains("curtir"))
         ) {
             return ResolvedIntent.FacebookLikeVisible
         }
 
-        // 8. Vídeos contínuos
+        // 9. Vídeos contínuos
         if (norm.contains("video") && (norm.contains("continua") || norm.contains("passa") || norm.contains("proximo") || norm.contains("seguinte"))) {
             return if (norm.contains("acabar") || norm.contains("terminar") || norm.contains("fim")) {
                 ResolvedIntent.ContinuousVideo("wait_end", 4000L)
@@ -161,19 +239,21 @@ object IntentUnderstanding {
             }
         }
 
-        // 9. Pesquisar dentro de uma aplicação ("Vai no YouTube e pesquisa Leviano")
-        extractAppSearch(trimmed, norm)?.let { (appName, query, openFirst, preferShort) ->
-            if (appName.isNotBlank() && query.isNotBlank()) {
+        // 10. Pesquisar dentro de uma aplicação ("Vai no YouTube e pesquisa Leviano")
+        extractAppSearch(body, norm)?.let { (appName, query, openFirst, preferShort) ->
+            if (appName.isNotBlank() && query.isNotBlank() && !isAssistantSelfName(appName)) {
                 return ResolvedIntent.SearchInApp(appName, query, openFirstResult = openFirst, preferShort = preferShort)
             }
         }
 
-        // 10. Abrir diretamente uma aplicação conhecida ("Entra no Gemini", "Abre a Play Store", "Vai à Plasytory")
+        // 11. Abrir diretamente uma aplicação conhecida ("Entra no Gemini", "Abre a Play Store")
         extractSimpleOpenApp(norm)?.let { appDisplay ->
-            return ResolvedIntent.OpenApp(appDisplay)
+            if (!isAssistantSelfName(appDisplay)) {
+                return ResolvedIntent.OpenApp(appDisplay)
+            }
         }
 
-        // 11. Detetar possível pronúncia ambígua de aplicação (ex.: "abre a play...")
+        // 12. Detetar possível pronúncia ambígua de aplicação (ex.: ignorar "gg" / "ia gg")
         extractAmbiguousAppSuggestion(norm)?.let { (spoken, suggestion) ->
             return ResolvedIntent.AmbiguousApp(spoken, suggestion)
         }
@@ -182,13 +262,46 @@ object IntentUnderstanding {
     }
 
     /**
+     * Resolve uma escolha falada completa perante uma lista real de resultados numerados.
+     * Suporta "o primeiro", "o segundo", "o último", "o clássico", "nenhum", "pesquisa outro", "cancela".
+     */
+    fun resolveChoiceAction(rawCommand: String, options: List<ChoiceOption>): ChoiceResolution {
+        val body = stripWakeName(rawCommand).ifBlank { rawCommand }
+        val norm = normalizeWithPhonetics(body)
+        if (norm.isBlank()) return ChoiceResolution.Unmatched
+
+        if (SmartWorkflows.isEmergencyStopPhrase(body) || cancelTaskTriggers.any { norm.contains(it) }) {
+            return ChoiceResolution.Cancel
+        }
+        if (norm in setOf("nenhum", "nenhuma", "nao quero nenhum", "nao quero nenhuma")) {
+            return ChoiceResolution.RejectNone
+        }
+        if (norm.contains("pesquisa outro") || norm.contains("procura outro") || norm.contains("outro resultado") || norm.contains("outra app")) {
+            return ChoiceResolution.SearchAnother
+        }
+        if (norm.contains("ultimo") || norm.contains("ultima")) {
+            options.maxByOrNull { it.index }?.let { return ChoiceResolution.Selected(it) }
+        }
+        if (norm.contains("aquele que disseste antes") || norm.contains("o anterior") || norm.contains("esse mesmo")) {
+            options.firstOrNull()?.let { return ChoiceResolution.Selected(it) }
+        }
+        val selected = resolveChoiceSelection(body, options)
+        return if (selected != null) ChoiceResolution.Selected(selected) else ChoiceResolution.Unmatched
+    }
+
+    /**
      * Resolve uma escolha falada pelo utilizador perante uma lista real de resultados numerados.
      * Ex.: "O clássico, número um", "primeiro", "número 2", "o segundo", "doodle".
      */
     fun resolveChoiceSelection(rawCommand: String, options: List<ChoiceOption>): ChoiceOption? {
         if (options.isEmpty()) return null
-        val norm = normalizeWithPhonetics(rawCommand)
+        val body = stripWakeName(rawCommand).ifBlank { rawCommand }
+        val norm = normalizeWithPhonetics(body)
         if (norm.isBlank()) return null
+
+        if (norm.contains("ultimo") || norm.contains("ultima")) {
+            return options.maxByOrNull { it.index }
+        }
 
         val indexPatterns: List<Pair<Int, Regex>> = listOf(
             1 to Regex("""\b(1|um|uma|primeiro|primeira|1o|1º|numero\s*1|numero\s*um|opcao\s*1)\b"""),
@@ -203,7 +316,6 @@ object IntentUnderstanding {
             }
         }
 
-        // Correspondência textual parcial com o rótulo real da opção (ex.: "classico" -> "Mini Militia Classic")
         val ptToEnHints = mapOf(
             "classico" to "classic",
             "fogo" to "fire",
@@ -243,7 +355,13 @@ object IntentUnderstanding {
             needsClarification = false,
             clarificationQuestion = "",
             goalCompleted = true,
-            actions = listOf(PlannedAction(ActionType.PLAYSTORE_INSTALL, target = intent.appName)),
+            actions = listOf(
+                PlannedAction(
+                    action = ActionType.PLAYSTORE_INSTALL,
+                    target = intent.appName,
+                    direction = if (intent.autoSelectFirst) "auto_first" else ""
+                )
+            ),
             engineName = "Compreensão Natural",
             modelUsed = "workflow-playstore"
         )
@@ -317,20 +435,53 @@ object IntentUnderstanding {
         else -> null
     }
 
-    private fun detectSmallTalk(norm: String): String? {
-        val actionKeywords = installVerbs + searchVerbs + openVerbs + listOf("play store", "youtube", "whatsapp", "facebook", "gemini", "chatgpt", "definicoes")
-        if (actionKeywords.any { containsWord(norm, it) }) return null
+    private fun isAssistantSelfName(candidate: String): Boolean {
+        val norm = ScreenElement.normalizeToken(candidate)
+        return norm in setOf("gg", "ia gg", "gege", "gêgê", "assistente")
+    }
+
+    private fun detectInformationalOrSmallTalk(norm: String, body: String): String? {
+        // Perguntas informativas sobre apps (ex.: "GG, como funciona o YouTube?") NUNCA abrem a app!
+        if (informationalQuestionRegex.containsMatchIn(body) || norm.startsWith("como funciona ")) {
+            return when {
+                norm.contains("youtube") ->
+                    "O YouTube é uma plataforma de vídeos onde podes pesquisar músicas, tutoriais, Shorts e canais. Se quiseres que eu abra e pesquise lá, diz por exemplo: GG, vai no YouTube e pesquisa Leviano."
+                norm.contains("play store") ->
+                    "A Play Store é a loja oficial do Android para descarregar e atualizar aplicações e jogos. Se quiseres instalar algo, diz por exemplo: GG, vai na Play Store e instala Mini Militia."
+                norm.contains("explica me isso") || norm == "explica" || norm == "explica me" ->
+                    "Claro! Diz-me exatamente o que queres que eu explique ou qual é a dúvida e eu respondo de forma simples."
+                else -> return null // deixa perguntas abertas seguirem para o motor de IA sem abrir apps
+            }
+        }
+
+        val actionKeywords = installVerbs + searchVerbs + openVerbs
+        val hasActionVerb = actionKeywords.any { containsWord(norm, it) }
+
+        // "Vamos conversar" / "Agora vamos conversar" mantém conversa sem abrir nada.
+        if (norm.contains("vamos conversar") || norm == "quero conversar" || norm == "agora vamos conversar") {
+            return "Claro, estamos a conversar! Podes perguntar o que quiseres ou pedir-me uma tarefa quando precisares."
+        }
+
+        if (norm == "estas ai" || norm == "estas a ouvir" || norm == "esta ai" || norm == "tás ai" || norm == "tas ai") {
+            return "Sim, estou aqui a ouvir! Como posso ajudar?"
+        }
+
+        if (hasActionVerb) return null
+
+        val mentionsApp = listOf("play store", "youtube", "whatsapp", "facebook", "gemini", "chatgpt", "definicoes")
+            .any { norm.contains(it) }
+        if (mentionsApp) return null
 
         return when {
             norm in setOf("ola", "oi", "bom dia", "boa tarde", "boa noite", "e ai", "hey", "hello") ||
                 norm.startsWith("ola como") || norm.startsWith("oi tudo") || norm.contains("como estas") || norm.contains("tudo bem") ->
-                "Olá! Estou ótimo e pronto para conversar ou ajudar-te com o telemóvel. Como estás hoje?"
+                "Olá! Sou a IA GG e estou pronta para conversar ou ajudar-te com o telemóvel. Como estás hoje?"
             norm.contains("quem es") || norm.contains("qual e o teu nome") || norm.contains("como te chamas") ->
-                "Sou a IA Ii, o teu assistente pessoal por voz no Android. Podemos conversar normalmente ou pedir-me tarefas nas tuas aplicações."
+                "Sou a IA GG, o teu assistente pessoal por voz no Android. Podemos conversar normalmente ou pedir-me tarefas nas tuas aplicações."
             norm in setOf("obrigado", "obrigada", "valeu", "muito obrigado", "muito obrigada") ->
-                "De nada! Precisas de mais alguma coisa ou queres continuar a conversar?"
+                "De nada! Queres continuar a conversar ou precisas de mais alguma tarefa?"
             norm.contains("que horas") || norm.contains("que podes fazer") || norm.contains("o que sabes fazer") ->
-                "Posso conversar contigo, abrir aplicações, pesquisar vídeos, ler resultados reais no ecrã e ajudar a instalar apps na Play Store."
+                "Posso conversar contigo, responder a perguntas, abrir aplicações, pesquisar vídeos, ler resultados reais no ecrã e ajudar a instalar apps na Play Store."
             else -> null
         }
     }
@@ -348,7 +499,7 @@ object IntentUnderstanding {
         if (!hasOpenVerb) return null
         val words = norm.split(' ').filter { it.length >= 4 }
         for (word in words) {
-            if (word in openVerbs || word in listOf("para", "esta", "isso", "aqui", "onde", "aplicacao")) continue
+            if (word in openVerbs || word in listOf("para", "esta", "isso", "aqui", "onde", "aplicacao", "gege")) continue
             val nearMatch = knownAppAliases.firstOrNull { (alias, _) ->
                 !alias.contains(' ') && alias.length >= 5 && levenshtein(word, alias) in 1..2
             }
@@ -391,7 +542,7 @@ object IntentUnderstanding {
         }
     }
 
-    private fun extractPlayStoreInstallTarget(original: String, norm: String): String? {
+    private fun extractPlayStoreInstallTarget(original: String, norm: String): Pair<String, Boolean>? {
         val mentionsPlayStore = norm.contains("play store") || norm.contains("playstore") || norm.contains("google play")
         val hasInstallVerb = installVerbs.any { containsWord(norm, it) }
         if (!hasInstallVerb) return null
@@ -399,15 +550,22 @@ object IntentUnderstanding {
             return null
         }
 
+        val autoSelectFirst = openFirstRegex.containsMatchIn(norm) ||
+            norm.contains("escolhe o primeiro") ||
+            norm.contains("seleciona o primeiro") ||
+            norm.contains("primeiro resultado") ||
+            norm.contains("1o resultado") ||
+            norm.contains("1º resultado")
+
         val patterns = listOf(
-            Regex("""(?:procura|procurar|pesquisa|pesquisar|busca|buscar)\s+(?:o|a|por|pelo|pela|app|aplicacao)?\s*([^,.;!?]+?)(?:\s*[,.;!?]|\s+e\s+(?:baixa|baixar|instala|instalar|descarrega|descarregar)|$)""", RegexOption.IGNORE_CASE),
+            Regex("""(?:procura|procurar|pesquisa|pesquisar|busca|buscar)\s+(?:o|a|por|pelo|pela|app|aplicacao)?\s*([^,.;!?]+?)(?:\s*[,.;!?]|\s+(?:e\s+)?(?:baixa|baixar|instala|instalar|descarrega|descarregar|escolhe|escolher|seleciona|selecionar|abre|abrir|clica|clicar)\b|$)""", RegexOption.IGNORE_CASE),
             Regex("""(?:baixa|baixar|descarrega|descarregar|instala|instalar|download|obtem|obter)(?:\s+e\s+(?:baixa|baixar|descarrega|descarregar|instala|instalar))?\s+(?:o|a|app|aplicacao|jogo)?\s*([^,.;!?]+?)(?:\s+(?:na|no|da|do|pela)\s+(?:google\s+play(?:\s*store)?|play\s*store)|\s*[,.;!?]|$)""", RegexOption.IGNORE_CASE)
         )
         for (regex in patterns) {
             val match = regex.find(norm)
             if (match != null) {
                 val candidate = cleanExtractedTarget(match.groupValues[1], removePlayStore = true)
-                if (candidate.isNotBlank()) return toDisplayCasing(original, candidate)
+                if (candidate.isNotBlank()) return toDisplayCasing(original, candidate) to autoSelectFirst
             }
         }
         return null
@@ -462,7 +620,7 @@ object IntentUnderstanding {
         if (removePlayStore) {
             s = s.replace(Regex("""\b(na|no|da|do|pela)?\s*(google\s+play(\s*store)?|play\s*store)\b"""), "")
         }
-        s = s.replace(Regex("""\b(baixa|baixar|instala|instalar|descarrega|descarregar|por favor|pra mim|para mim|agora)\b"""), "")
+        s = s.replace(Regex("""\b(baixa|baixar|instala|instalar|descarrega|descarregar|escolhe|escolher|seleciona|selecionar|por favor|pra mim|para mim|agora)\b"""), "")
         s = s.replace(Regex("""^(o|a|os|as|um|uma|app|aplicacao|aplicativo|jogo)\s+"""), "")
         return s.replace(Regex("""\s+"""), " ").trim().trim(',', '.', ';', '!', '?')
     }
@@ -471,7 +629,7 @@ object IntentUnderstanding {
         var s = raw.trim()
         s = s.replace(aliasNorm, "")
         s = s.replace(openFirstRegex, "")
-        s = s.replace(Regex("""\b(e\s+mostra\s+os\s+resultados|e\s+abre\s+o\s+primeiro.*|e\s+clica\s+no\s+primeiro.*|e\s+reproduz\s+o\s+primeiro.*|e\s+toca\s+o\s+primeiro.*|por favor|pra mim|para mim|no|na|em|pelo|pela|e mostra os resultados|e abre|e reproduz|e toca)\b"""), "")
+        s = s.replace(Regex("""\b(e\s+mostra\s+os\s+resultados|e\s+abre\s+o\s+primeiro.*|e\s+clica\s+no\s+primeiro.*|e\s+reproduz\s+o\s+primeiro.*|e\s+toca\s+o\s+primeiro.*|e\s+depois\s+espera.*|por favor|pra mim|para mim|no|na|em|pelo|pela|e mostra os resultados|e abre|e reproduz|e toca)\b"""), "")
         s = s.replace(Regex("""^(o|a|os|as|um|uma|musica|musicas|video|videos|conversa|do|da|de)\s+"""), "")
         return s.replace(Regex("""\s+"""), " ").trim().trim(',', '.', ';', '!', '?')
     }

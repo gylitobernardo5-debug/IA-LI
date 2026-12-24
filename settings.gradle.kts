@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "IA Ii"
+rootProject.name = "IA GG"
 
 include(":app")

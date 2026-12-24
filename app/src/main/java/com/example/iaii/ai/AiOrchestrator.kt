@@ -27,7 +27,8 @@ interface AiRepository {
         recentHistory: List<ChatTurn>,
         stepIndex: Int = 1,
         maxSteps: Int = 8,
-        previousStepOutcomes: List<String> = emptyList()
+        previousStepOutcomes: List<String> = emptyList(),
+        taskStateSummary: String = ""
     ): AiPlanOutcome
 
     suspend fun testEngine(engineId: String): EngineTestResult
@@ -76,7 +77,8 @@ class AiOrchestrator(
         recentHistory: List<ChatTurn>,
         stepIndex: Int,
         maxSteps: Int,
-        previousStepOutcomes: List<String>
+        previousStepOutcomes: List<String>,
+        taskStateSummary: String
     ): AiPlanOutcome {
         engineRegistry.ensureDefaultsSeeded()
         val settings = preferencesRepository.settings.value
@@ -110,7 +112,8 @@ class AiOrchestrator(
             recentHistory = recentHistory,
             stepIndex = stepIndex,
             maxSteps = maxSteps,
-            previousStepOutcomes = previousStepOutcomes
+            previousStepOutcomes = previousStepOutcomes,
+            taskStateSummary = taskStateSummary
         )
 
         val attempts = mutableListOf<String>()

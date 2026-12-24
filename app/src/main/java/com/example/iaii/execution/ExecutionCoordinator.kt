@@ -7,6 +7,7 @@ import com.example.iaii.ai.AiRepository
 import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
+import com.example.iaii.navigation.ChoiceResolution
 import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.NavigationDecision
 import com.example.iaii.navigation.ResolvedIntent
@@ -42,7 +43,9 @@ data class AssistantSnapshotUi(
     val pendingChoice: PendingChoice? = null,
     val queuedCount: Int = 0,
     val isContinuousLoopActive: Boolean = false,
-    val isSpeaking: Boolean = false
+    val isSpeaking: Boolean = false,
+    val taskState: TaskState? = null,
+    val activeTaskSummary: String = ""
 )
 
 /**
@@ -65,6 +68,9 @@ class ExecutionCoordinator(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val smartWorkflows = SmartWorkflows(appDiscoveryManager)
+    val taskStateMachine = TaskStateMachine()
+    @Volatile
+    private var isTaskPaused: Boolean = false
     private var executionJob: Job? = null
     private val conversationHistory = ArrayDeque<ChatTurn>()
     private var remainingActions: ArrayDeque<PlannedAction> = ArrayDeque()
@@ -91,6 +97,28 @@ class ExecutionCoordinator(
                 emergencyStop("Comando de paragem recebido: execução interrompida.")
                 return
             }
+            ResolvedIntent.CancelInstallOrTask -> {
+                val hasCancelBtn = smartWorkflows.hasActivePlayStoreCancelButton()
+                taskStateMachine.cancel("Cancelada pelo utilizador.")
+                val msg = if (hasCancelBtn) {
+                    "Tarefa cancelada e pedido de cancelamento enviado à Play Store."
+                } else {
+                    "Tarefa e ações pendentes canceladas."
+                }
+                emergencyStop(msg)
+                if (hasCancelBtn) {
+                    scope.launch { smartWorkflows.cancelActivePlayStoreInstall() }
+                }
+                return
+            }
+            ResolvedIntent.PauseTask -> {
+                pauseCurrentTask()
+                return
+            }
+            ResolvedIntent.ResumeTask -> {
+                resumeCurrentTask()
+                return
+            }
             ResolvedIntent.InterruptSpeech -> {
                 interruptSpeaking("Fala interrompida. Estou a escutar.")
                 return
@@ -106,19 +134,70 @@ class ExecutionCoordinator(
                 )
                 return
             }
+            is ResolvedIntent.SmallTalkOrQuestion -> {
+                // Conversa durante tarefa ativa: responde imediatamente SEM cancelar nem reiniciar a tarefa!
+                if (executionJob?.isActive == true || isTaskPaused) {
+                    recordHistory("user", clean)
+                    recordHistory("assistant", intent.quickLocalReply)
+                    _uiState.value = _uiState.value.copy(
+                        lastReply = intent.quickLocalReply,
+                        statusMessage = intent.quickLocalReply
+                    )
+                    if (preferencesRepository.settings.value.ttsEnabled) {
+                        speechOutputManager?.speak(intent.quickLocalReply)
+                    }
+                    return
+                }
+            }
             else -> Unit
         }
 
-        // Se a IA estiver a aguardar uma escolha numerada por voz (ex.: "O clássico, número um")
+        // Se a IA GG estiver a aguardar uma escolha numerada por voz (ex.: "O primeiro", "O último", "Nenhum", "Cancela")
         val waitingChoice = _uiState.value.pendingChoice
         if (waitingChoice != null) {
-            val picked = IntentUnderstanding.resolveChoiceSelection(clean, waitingChoice.options)
-            if (picked != null) {
-                selectPendingChoiceOption(picked)
-                return
+            when (val resolution = IntentUnderstanding.resolveChoiceAction(clean, waitingChoice.options)) {
+                is ChoiceResolution.Selected -> {
+                    selectPendingChoiceOption(resolution.option)
+                    return
+                }
+                ChoiceResolution.RejectNone -> {
+                    _uiState.value = _uiState.value.copy(
+                        pendingChoice = null,
+                        state = AssistantState.READY,
+                        statusMessage = "Está bem, não escolhi nenhuma opção. Queres pesquisar outro nome ou continuar a conversar?",
+                        lastReply = "Está bem, não escolhi nenhuma opção. Queres pesquisar outro nome ou continuar a conversar?"
+                    )
+                    taskStateMachine.cancel("Utilizador rejeitou opções apresentadas.")
+                    commandQueue.setState(AssistantState.READY)
+                    if (preferencesRepository.settings.value.ttsEnabled) {
+                        speechOutputManager?.speak("Está bem, não escolhi nenhuma opção. Queres pesquisar outro nome?")
+                    }
+                    return
+                }
+                ChoiceResolution.SearchAnother -> {
+                    _uiState.value = _uiState.value.copy(
+                        pendingChoice = null,
+                        state = AssistantState.READY,
+                        statusMessage = "Está bem! Diz-me o nome do outro resultado ou app que queres pesquisar.",
+                        lastReply = "Diz-me o nome que queres pesquisar agora."
+                    )
+                    taskStateMachine.cancel("Utilizador pediu nova pesquisa.")
+                    commandQueue.setState(AssistantState.READY)
+                    if (preferencesRepository.settings.value.ttsEnabled) {
+                        speechOutputManager?.speak("Está bem! Diz-me o nome que queres pesquisar agora.")
+                    }
+                    return
+                }
+                ChoiceResolution.Cancel -> {
+                    taskStateMachine.cancel("Cancelado durante escolha.")
+                    emergencyStop("Escolha cancelada. Estou pronto para conversar ou ajudar.")
+                    return
+                }
+                ChoiceResolution.Unmatched -> {
+                    // Se não for uma escolha da lista e for conversa/novo comando, limpa a lista pendente.
+                    _uiState.value = _uiState.value.copy(pendingChoice = null)
+                }
             }
-            // Se não for uma escolha da lista e for conversa/novo comando, limpa a lista pendente.
-            _uiState.value = _uiState.value.copy(pendingChoice = null)
         }
 
         when (val enq = commandQueue.enqueue(clean)) {
@@ -225,6 +304,51 @@ class ExecutionCoordinator(
         _uiState.value = _uiState.value.copy(isSpeaking = active)
     }
 
+    fun pauseCurrentTask(reason: String = "Está bem, pus a tarefa em pausa. Diz \"GG, continua\" quando quiseres retomar.") {
+        if (!taskStateMachine.context.isActive && executionJob?.isActive != true) {
+            val idleMsg = "Não há nenhuma tarefa ativa para pausar. Estou aqui se quiseres conversar."
+            _uiState.value = _uiState.value.copy(statusMessage = idleMsg, lastReply = idleMsg)
+            if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(idleMsg)
+            return
+        }
+        isTaskPaused = true
+        val ctx = taskStateMachine.pause(reason)
+        commandQueue.setState(AssistantState.PAUSED)
+        _uiState.value = _uiState.value.copy(
+            state = AssistantState.PAUSED,
+            statusMessage = reason,
+            lastReply = reason,
+            taskState = ctx.currentState,
+            activeTaskSummary = "${ctx.currentState.labelPt} · ${ctx.targetAppName.ifBlank { "tarefa" }}"
+        )
+        if (preferencesRepository.settings.value.ttsEnabled) {
+            speechOutputManager?.speak(reason)
+        }
+    }
+
+    fun resumeCurrentTask() {
+        if (!isTaskPaused && taskStateMachine.context.currentState != TaskState.PAUSED) {
+            val idleMsg = "Não há nenhuma tarefa em pausa. Podes dizer-me o que queres fazer."
+            _uiState.value = _uiState.value.copy(statusMessage = idleMsg, lastReply = idleMsg)
+            if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(idleMsg)
+            return
+        }
+        isTaskPaused = false
+        val ctx = taskStateMachine.resume()
+        commandQueue.setState(AssistantState.EXECUTING)
+        val msg = "Está bem, vou continuar a tarefa (${ctx.currentState.labelPt})."
+        _uiState.value = _uiState.value.copy(
+            state = AssistantState.EXECUTING,
+            statusMessage = msg,
+            lastReply = msg,
+            taskState = ctx.currentState,
+            activeTaskSummary = "${ctx.currentState.labelPt} · ${ctx.targetAppName.ifBlank { "tarefa" }}"
+        )
+        if (preferencesRepository.settings.value.ttsEnabled) {
+            speechOutputManager?.speak(msg)
+        }
+    }
+
     fun selectPendingChoiceOption(option: ChoiceOption) {
         val pending = _uiState.value.pendingChoice ?: return
         _uiState.value = _uiState.value.copy(pendingChoice = null)
@@ -243,7 +367,9 @@ class ExecutionCoordinator(
                         if (preferencesRepository.settings.value.ttsEnabled) {
                             speechOutputManager?.speak(line)
                         }
-                    }
+                    },
+                    stateMachine = taskStateMachine,
+                    isPausedProvider = { isTaskPaused }
                 )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
@@ -261,8 +387,10 @@ class ExecutionCoordinator(
     fun emergencyStop(customMessage: String = "Paragem de emergência executada. Fila limpa.") {
         executionJob?.cancel()
         executionJob = null
+        isTaskPaused = false
         remainingActions.clear()
         currentGoalCompleted = true
+        taskStateMachine.cancel(customMessage)
         commandQueue.clearAllAndReset(AssistantState.READY)
         speechOutputManager?.stop()
         _uiState.value = _uiState.value.copy(
@@ -273,7 +401,9 @@ class ExecutionCoordinator(
             pendingChoice = null,
             queuedCount = 0,
             isContinuousLoopActive = false,
-            isSpeaking = false
+            isSpeaking = false,
+            taskState = TaskState.CANCELLED,
+            activeTaskSummary = ""
         )
     }
 
@@ -381,6 +511,21 @@ class ExecutionCoordinator(
                     else -> Unit
                 }
                 val directPlan = IntentUnderstanding.toActionPlan(directIntent)
+                val targetAppHint = when (directIntent) {
+                    is ResolvedIntent.PlayStoreInstall -> "Play Store"
+                    is ResolvedIntent.SearchInApp -> directIntent.appName
+                    is ResolvedIntent.OpenApp -> directIntent.appName
+                    is ResolvedIntent.ConverseWithAiApp -> directIntent.appName
+                    ResolvedIntent.FacebookLikeVisible -> "Facebook"
+                    else -> ""
+                }
+                taskStateMachine.startTask(
+                    originalCommand = next.text,
+                    interpretedIntent = directIntent::class.simpleName.orEmpty(),
+                    targetAppName = targetAppHint,
+                    finalGoal = next.text
+                )
+                taskStateMachine.transition(TaskState.UNDERSTANDING, "Intenção compreendida")
                 if (directPlan != null) {
                     applyPlanAndRun(directPlan, fallbackUsed = false)
                     return@launch
@@ -433,7 +578,8 @@ class ExecutionCoordinator(
                 recentHistory = conversationHistory.toList(),
                 stepIndex = currentAutonomousStep,
                 maxSteps = MAX_AUTONOMOUS_STEPS,
-                previousStepOutcomes = currentStepOutcomes.toList()
+                previousStepOutcomes = currentStepOutcomes.toList(),
+                taskStateSummary = taskStateMachine.context.toPromptContext()
             )
         ) {
             is AiPlanOutcome.AllFailed -> handleFailure(outcome.message)
@@ -563,12 +709,25 @@ class ExecutionCoordinator(
         val service = IaIiAccessibilityService.instance
         return when (action.action) {
             ActionType.OPEN_APP -> {
+                val fgPkg = service?.captureCurrentSnapshot()?.packageName.orEmpty()
                 val apps = appDiscoveryManager.getAllApps()
                 when (val match = AppFuzzyMatcher.resolve(action.target, apps)) {
                     is AppMatchResult.Exact -> {
-                        val launched = appDiscoveryManager.launchApp(match.app.packageName)
-                        if (launched) "Aplicação aberta: ${match.app.label}."
-                        else "Não foi possível abrir ${match.app.label}."
+                        if (fgPkg.equals(match.app.packageName, ignoreCase = true) ||
+                            taskStateMachine.context.shouldSkipOpenApp(fgPkg)
+                        ) {
+                            taskStateMachine.confirmAppOpen(match.app.label, match.app.packageName)
+                            "${match.app.label} já está aberta."
+                        } else {
+                            taskStateMachine.transition(TaskState.OPENING_APP, "A abrir ${match.app.label}")
+                            val launched = appDiscoveryManager.launchApp(match.app.packageName)
+                            if (launched) {
+                                taskStateMachine.confirmAppOpen(match.app.label, match.app.packageName)
+                                "Aplicação aberta: ${match.app.label}."
+                            } else {
+                                "Não foi possível abrir ${match.app.label}."
+                            }
+                        }
                     }
                     is AppMatchResult.Ambiguous -> {
                         val names = match.candidates.joinToString(", ") { it.label }
@@ -578,15 +737,24 @@ class ExecutionCoordinator(
                     }
                     AppMatchResult.NotFound -> {
                         val direct = appDiscoveryManager.launchApp(action.target)
-                        if (direct) "Aplicação aberta." else "Não encontrei a aplicação \"${action.target}\"."
+                        if (direct) {
+                            taskStateMachine.confirmAppOpen(action.target, action.target)
+                            "Aplicação aberta."
+                        } else {
+                            "Não encontrei a aplicação \"${action.target}\"."
+                        }
                     }
                 }
             }
             ActionType.FIND_AND_CLICK -> {
                 if (service == null) {
                     "Serviço de Acessibilidade desativado. Ative-o nas Definições."
+                } else if (taskStateMachine.context.isTargetAppReferenceForbidden(action.target)) {
+                    // Correção prioritária: nunca procurar nem clicar na própria app alvo já aberta!
+                    "A aplicação \"${taskStateMachine.context.targetAppName}\" já está aberta e confirmada. A avançar para a próxima etapa."
                 } else {
                     val found = findWithSmartNavigation(service, action.target)
+                    taskStateMachine.recordAction("find_and_click(${action.target})=$found")
                     if (found) "Elemento \"${action.target}\" acionado."
                     else "Não foi possível localizar \"${action.target}\" neste ecrã."
                 }
@@ -649,7 +817,10 @@ class ExecutionCoordinator(
                         if (preferencesRepository.settings.value.ttsEnabled) {
                             speechOutputManager?.speak(line)
                         }
-                    }
+                    },
+                    autoSelectFirst = action.direction.equals("auto_first", ignoreCase = true),
+                    stateMachine = taskStateMachine,
+                    isPausedProvider = { isTaskPaused }
                 )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
                 if (preferencesRepository.settings.value.ttsEnabled) {
@@ -758,6 +929,9 @@ class ExecutionCoordinator(
         service: IaIiAccessibilityService,
         target: String
     ): Boolean {
+        if (taskStateMachine.context.isTargetAppReferenceForbidden(target)) {
+            return false
+        }
         val normTarget = target.trim().lowercase()
         if (normTarget in setOf("pesquisar", "search", "procurar", "lupa")) {
             if (service.findAndClickSearch()) return true
@@ -767,6 +941,10 @@ class ExecutionCoordinator(
         val navigator = SmartNavigator(maxSteps = preferencesRepository.settings.value.maxNavigationSteps)
         while (true) {
             val snapshot = service.captureCurrentSnapshot() ?: return false
+            if (taskStateMachine.recordStepSignatureAndDetectCycle("${snapshot.packageName}:${snapshot.fingerprint}:$normTarget")) {
+                updateStatus("Ciclo de navegação detetado. A interromper repetição sem progresso.")
+                return false
+            }
             when (val decision = navigator.decideNext(snapshot, target)) {
                 is NavigationDecision.Found -> {
                     val label = decision.element.displayLabel.ifBlank { target }
@@ -792,6 +970,12 @@ class ExecutionCoordinator(
     }
 
     private suspend fun finishCommand(status: String, summary: String) {
+        if (status == "CONCLUIDO") {
+            taskStateMachine.complete(summary)
+        } else {
+            taskStateMachine.fail(summary)
+        }
+        isTaskPaused = false
         commandLogDao.insert(
             CommandLogEntity(
                 commandText = currentCommandText,
@@ -808,12 +992,16 @@ class ExecutionCoordinator(
             state = AssistantState.READY,
             statusMessage = summary,
             queuedCount = commandQueue.size(),
-            isContinuousLoopActive = false
+            isContinuousLoopActive = false,
+            taskState = if (status == "CONCLUIDO") TaskState.COMPLETED else TaskState.FAILED,
+            activeTaskSummary = ""
         )
         processNextInQueue()
     }
 
     private suspend fun handleFailure(message: String) {
+        taskStateMachine.fail(message)
+        isTaskPaused = false
         commandQueue.setState(AssistantState.ERROR)
         errorLogDao.insert(
             ErrorLogEntity(
@@ -838,7 +1026,9 @@ class ExecutionCoordinator(
             statusMessage = message,
             lastReply = message,
             queuedCount = commandQueue.size(),
-            isContinuousLoopActive = false
+            isContinuousLoopActive = false,
+            taskState = TaskState.FAILED,
+            activeTaskSummary = ""
         )
         if (preferencesRepository.settings.value.ttsEnabled) {
             speechOutputManager?.speak(message)
@@ -848,9 +1038,16 @@ class ExecutionCoordinator(
     }
 
     private fun updateStatus(message: String) {
+        val ctx = taskStateMachine.context
         _uiState.value = _uiState.value.copy(
             state = commandQueue.state.value,
-            statusMessage = message
+            statusMessage = message,
+            taskState = ctx.currentState.takeIf { ctx.taskId.isNotBlank() },
+            activeTaskSummary = if (ctx.isActive) {
+                "${ctx.currentState.labelPt}${if (ctx.targetAppName.isNotBlank()) " · ${ctx.targetAppName}" else ""}"
+            } else {
+                ""
+            }
         )
     }
 

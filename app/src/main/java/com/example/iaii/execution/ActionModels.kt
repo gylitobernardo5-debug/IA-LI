@@ -13,6 +13,8 @@ enum class AssistantState(val labelPt: String) {
     AWAITING_AUTHORIZATION("A aguardar autorização"),
     VERIFYING("A verificar"),
     RECOVERING("A recuperar"),
+    PAUSED("Em pausa"),
+    CANCELLED("Cancelada"),
     COMPLETED("Concluída"),
     ERROR("Falhou")
 }

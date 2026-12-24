@@ -162,7 +162,7 @@ class OpenAiCompatibleEngine(
             .addHeader("Content-Type", "application/json")
             .apply {
                 if (engineType == EngineType.OPENROUTER) {
-                    addHeader("X-Title", "IA Ii Android Assistant")
+                    addHeader("X-Title", "IA GG Android Assistant")
                 }
             }
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))

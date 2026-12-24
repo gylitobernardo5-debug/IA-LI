@@ -232,7 +232,7 @@ class FloatingOverlayService : Service() {
         }
 
         val stateText = TextView(this).apply {
-            text = "IA Ii · Pronto"
+            text = "IA GG · Pronto"
             setTextColor(Color.parseColor("#00E676"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
@@ -337,7 +337,7 @@ class FloatingOverlayService : Service() {
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasMic) {
-                app.container.executionCoordinator.setVoiceError("Autorize o microfone na app IA Ii.")
+                app.container.executionCoordinator.setVoiceError("Autorize o microfone na app IA GG.")
                 return@attachDragBehavior
             }
             val current = app.container.commandQueue.state.value
@@ -416,10 +416,12 @@ class FloatingOverlayService : Service() {
                     AssistantState.AWAITING_AUTHORIZATION -> Triple("Autorizar", "#F2B63D", "Falar")
                     AssistantState.VERIFYING -> Triple("A verificar", "#39D9A9", "Cancelar")
                     AssistantState.RECOVERING -> Triple("A recuperar", "#F2B63D", "Cancelar")
+                    AssistantState.PAUSED -> Triple("Em pausa", "#F2B63D", "Continuar")
+                    AssistantState.CANCELLED -> Triple("Cancelada", "#9FB0A5", "Falar")
                     AssistantState.COMPLETED -> Triple("Concluída", "#00E676", "Falar")
                     AssistantState.ERROR -> Triple("Falhou", "#FF5A5F", "Falar")
                 }
-                statusBadge?.text = "IA Ii · $label"
+                statusBadge?.text = "IA GG · $label"
                 statusBadge?.setTextColor(Color.parseColor(colorHex))
                 actionButton?.text = actionLabel
 

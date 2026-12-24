@@ -2,7 +2,7 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Identidade IA Ii — Preto Profundo + Verde Neon Profissional (Alto Contraste, Sem Animações)
+// Identidade IA GG — Preto Profundo + Verde Neon Profissional (Alto Contraste, Sem Animações)
 val DeepBlack = Color(0xFF050806)
 val ObsidianGreen = Color(0xFF0A110D)
 val CardDarkGreen = Color(0xFF0F1913)

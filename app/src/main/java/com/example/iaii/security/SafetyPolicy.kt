@@ -91,7 +91,7 @@ object SafetyPolicy {
                     allowed = false,
                     requiresConfirmation = false,
                     category = RiskCategory.SECURITY_BYPASS,
-                    reason = "Operação bloqueada: a IA Ii não contorna autenticação, bloqueios nem executa reinício ou alteração privilegiada."
+                    reason = "Operação bloqueada: a IA GG não contorna autenticação, bloqueios nem executa reinício ou alteração privilegiada."
                 )
             }
         }

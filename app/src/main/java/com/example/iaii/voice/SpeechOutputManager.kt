@@ -205,7 +205,7 @@ class SpeechOutputManager(
         apiKey: String,
         model: String,
         voiceId: String,
-        sampleText: String = "Olá! Eu sou a voz natural configurada na IA Ii."
+        sampleText: String = "Olá! Eu sou a voz natural configurada na IA GG."
     ): String {
         stop()
         if (!preset.supportsExternalTts) {
