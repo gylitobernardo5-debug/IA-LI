@@ -2,11 +2,17 @@ package com.example.iaii.voice
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import kotlin.math.abs
 
 sealed class PiperRuntimeStatus {
     data object Ready : PiperRuntimeStatus()
@@ -19,26 +25,56 @@ data class PiperModelAssets(
     val espeakDataDir: File?,
     val configJsonFile: File?,
     val hasPortugueseDict: Boolean,
-    val missingItems: List<String>
+    val missingItems: List<String>,
+    val onnxSizeBytes: Long = 0L
 ) {
     val allReady: Boolean
         get() = missingItems.isEmpty() && onnxFile != null && tokensFile != null && espeakDataDir != null
+
+    val isFullSizeOnnx: Boolean
+        get() = onnxSizeBytes >= 40_000_000L
+
+    fun summary(): String {
+        if (!allReady) {
+            return "Incompleto (falta: ${missingItems.joinToString(", ")})"
+        }
+        val onnxMb = String.format(java.util.Locale.US, "%.1f MB", onnxSizeBytes.toDouble() / (1024.0 * 1024.0))
+        val dictNote = if (hasPortugueseDict) "pt_dict/roa/pt OK" else "sem pt_dict"
+        return "ONNX $onnxMb, tokens.txt OK, espeak-ng-data OK ($dictNote)"
+    }
 }
 
 sealed class PiperInitResult {
-    data class Initialized(val sampleRateHz: Int, val numSpeakers: Int, val version: String) : PiperInitResult()
+    data class Initialized(
+        val sampleRateHz: Int,
+        val numSpeakers: Int,
+        val version: String,
+        val prepTimeMs: Long
+    ) : PiperInitResult()
+
     data class Failed(val reason: String) : PiperInitResult()
 }
 
+data class VoiceDiagnostics(
+    val deviceAbi: String = "a verificar",
+    val runtimeVersion: String = "sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION}",
+    val assetsStatus: String = "Não verificado",
+    val initResult: String = "Não inicializado",
+    val lastSamplesCount: Int = 0,
+    val lastSampleRateHz: Int = 0,
+    val lastPeakAmplitude: Float = 0f,
+    val lastPrepTimeMs: Long = 0L,
+    val lastGenTimeMs: Long = 0L,
+    val lastPlaybackError: String? = null,
+    val lastTechnicalError: String? = null
+)
+
 /**
- * Motor neural offline REAL baseado em k2-fsa/sherpa-onnx v2.0.4 (`libsherpa-onnx-jni.so`,
- * ONNX Runtime ligado estaticamente) + modelo Piper VITS Tugão (pt-PT masculino).
+ * Motor neural offline REAL baseado em k2-fsa/sherpa-onnx **v1.13.8** (com `PiperPhonemizeLexicon`
+ * e `espeak-ng` embutidos na `libsherpa-onnx-jni.so`, ONNX Runtime ligado estaticamente).
  *
- * Regras rigorosas:
- * - Nunca finge síntese neuronal nem usa gravações pré-feitas.
- * - Só reporta pronto/activo quando a biblioteca nativa está carregada E `OfflineTts` foi
- *   realmente inicializado com `sampleRate() > 0`.
- * - Apanha `Throwable` (incluindo `UnsatisfiedLinkError`) para reportar o erro exacto sem crashar a app.
+ * NOTA: A série v2.0.x removeu o frontend espeak-ng e devolvia `(samples=0, sr=0)`.
+ * A série v1.13.8 inclui `espeak-ng-data`, `phontab` e `pt_dict` directamente na biblioteca nativa ARMv7.
  */
 class PiperSherpaEngine(context: Context) {
     private val appContext = context.applicationContext
@@ -65,19 +101,49 @@ class PiperSherpaEngine(context: Context) {
     @Volatile
     private var lastInitError: String? = null
 
+    @Volatile
+    private var hasVerifiedAudioPlayback: Boolean = false
+
+    private val _diagnostics = MutableStateFlow(
+        VoiceDiagnostics(
+            deviceAbi = readSupportedAbis(),
+            runtimeVersion = "sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION} (espeak-ng embutido)"
+        )
+    )
+    val diagnostics: StateFlow<VoiceDiagnostics> = _diagnostics.asStateFlow()
+
     fun isInitialized(): Boolean = activeTts != null && initializedSampleRate > 0
 
+    fun isOperationalWithAudio(): Boolean = isInitialized() && hasVerifiedAudioPlayback
+
     fun getLastInitError(): String? = lastInitError
+
+    fun recordPlaybackError(error: String?) {
+        _diagnostics.value = _diagnostics.value.copy(
+            lastPlaybackError = error,
+            lastTechnicalError = error ?: _diagnostics.value.lastTechnicalError
+        )
+        if (!error.isNullOrBlank()) {
+            Log.w(TAG, "playback_error=$error")
+        }
+    }
+
+    fun markAudioPlaybackVerified() {
+        hasVerifiedAudioPlayback = true
+    }
 
     fun checkNativeLibrary(): PiperRuntimeStatus {
         val loaded = nativeLibLoaded ?: tryLoadNative().also { nativeLibLoaded = it }
         if (!loaded) {
-            val abis = Build.SUPPORTED_ABIS?.joinToString(", ").orEmpty().ifBlank { "desconhecido" }
+            val abis = readSupportedAbis()
             val detail = loadError?.let { " ($it)" }.orEmpty()
-            return PiperRuntimeStatus.Unavailable(
-                reason = "Falha ao carregar libsherpa-onnx-jni.so (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION}) para ABI [$abis]$detail.",
-                missingNativeLib = true
+            val reason = "Falha ao carregar libsherpa-onnx-jni.so (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION}) para ABI [$abis]$detail."
+            _diagnostics.value = _diagnostics.value.copy(
+                deviceAbi = abis,
+                initResult = "Falha no carregamento nativo",
+                lastTechnicalError = reason
             )
+            return PiperRuntimeStatus.Unavailable(reason = reason, missingNativeLib = true)
         }
         return PiperRuntimeStatus.Ready
     }
@@ -99,6 +165,7 @@ class PiperSherpaEngine(context: Context) {
         }
 
         val assets = findModelAssets(dir)
+        _diagnostics.value = _diagnostics.value.copy(assetsStatus = assets.summary())
         if (!assets.allReady) {
             val missing = assets.missingItems.joinToString(", ")
             return PiperRuntimeStatus.Unavailable(
@@ -110,13 +177,18 @@ class PiperSherpaEngine(context: Context) {
     }
 
     /**
-     * Cria realmente o motor `OfflineTts` com os ficheiros extraídos do Tugão e valida
-     * `sampleRate()` e `numSpeakers()`. Só devolve `Initialized` se o motor real nascer sem erros.
+     * Deve ser chamado APENAS em thread de fundo (Dispatchers.IO).
+     * Valida rigorosamente TODOS os ficheiros `espeak-ng-data` antes de criar `OfflineTts`
+     * (evita `SHERPA_ONNX_EXIT(-1)` no `std::call_once` interno de `InitEspeak`).
      */
     fun initializeAndVerify(modelDir: File): PiperInitResult {
         val readiness = checkReadiness(modelDir)
         if (readiness is PiperRuntimeStatus.Unavailable) {
             lastInitError = readiness.reason
+            _diagnostics.value = _diagnostics.value.copy(
+                initResult = "Falha na preparação",
+                lastTechnicalError = readiness.reason
+            )
             return PiperInitResult.Failed(readiness.reason)
         }
 
@@ -125,26 +197,27 @@ class PiperSherpaEngine(context: Context) {
         val tokens = assets.tokensFile ?: return failInit("Ficheiro tokens.txt não encontrado.")
         val espeakDir = assets.espeakDataDir ?: return failInit("Pasta espeak-ng-data não encontrada.")
 
-        val key = "${onnx.absolutePath}|${onnx.length()}|${tokens.absolutePath}|${espeakDir.absolutePath}"
+        val key = "${onnx.absolutePath}|${onnx.length()}|${tokens.absolutePath}|${tokens.length()}|${espeakDir.absolutePath}"
         synchronized(engineLock) {
             val existing = activeTts
             if (existing != null && activeAssetKey == key && initializedSampleRate > 0) {
                 return PiperInitResult.Initialized(
                     sampleRateHz = initializedSampleRate,
                     numSpeakers = initializedSpeakers,
-                    version = VoiceModelCatalog.SHERPA_ONNX_VERSION
+                    version = VoiceModelCatalog.SHERPA_ONNX_VERSION,
+                    prepTimeMs = _diagnostics.value.lastPrepTimeMs
                 )
             }
 
             releaseLocked()
-
+            val startMs = SystemClock.elapsedRealtime()
             return try {
-                // Calibração exacta de pt_PT-tugao-medium.onnx.json
+                // Caminhos absolutos obrigatórios para espeak-ng no Android
                 val vitsConfig = OfflineTtsVitsModelConfig(
                     model = onnx.absolutePath,
                     lexicon = "",
                     tokens = tokens.absolutePath,
-                    dataDir = espeakDir.absolutePath,
+                    dataDir = espeakDir.absolutePath.trimEnd('/'),
                     dictDir = "",
                     noiseScale = DEFAULT_NOISE_SCALE,
                     noiseScaleW = DEFAULT_NOISE_SCALE_W,
@@ -159,11 +232,14 @@ class PiperSherpaEngine(context: Context) {
                 val ttsConfig = OfflineTtsConfig(
                     model = modelConfig,
                     maxNumSentences = 1,
-                    silenceScale = 0.2f
+                    silenceScale = DEFAULT_SILENCE_SCALE
                 )
+
                 val instance = OfflineTts(assetManager = null, config = ttsConfig)
                 val sr = instance.sampleRate()
                 val speakers = instance.numSpeakers().coerceAtLeast(1)
+                val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+
                 if (sr <= 0) {
                     runCatching { instance.release() }
                     failInit("OfflineTts inicializou com taxa de amostragem inválida ($sr Hz).")
@@ -173,24 +249,33 @@ class PiperSherpaEngine(context: Context) {
                     initializedSampleRate = sr
                     initializedSpeakers = speakers
                     lastInitError = null
+                    val initMsg = "OK ($sr Hz, $speakers voz, ${elapsedMs}ms)"
+                    _diagnostics.value = _diagnostics.value.copy(
+                        assetsStatus = assets.summary(),
+                        initResult = initMsg,
+                        lastPrepTimeMs = elapsedMs,
+                        lastTechnicalError = null
+                    )
+                    Log.i(TAG, "init_ok abi=${readSupportedAbis()} rt=${VoiceModelCatalog.SHERPA_ONNX_VERSION} sr=$sr speakers=$speakers threads=${modelConfig.numThreads} prepMs=$elapsedMs")
                     PiperInitResult.Initialized(
                         sampleRateHz = sr,
                         numSpeakers = speakers,
-                        version = VoiceModelCatalog.SHERPA_ONNX_VERSION
+                        version = VoiceModelCatalog.SHERPA_ONNX_VERSION,
+                        prepTimeMs = elapsedMs
                     )
                 }
             } catch (t: Throwable) {
                 releaseLocked()
                 val msg = buildDetailedError("Falha ao inicializar OfflineTts (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})", t)
-                lastInitError = msg
-                PiperInitResult.Failed(msg)
+                Log.w(TAG, "init_fail $msg")
+                failInit(msg)
             }
         }
     }
 
     /**
      * Gera áudio WAV NOVO em tempo real com o modelo neural Tugão (sem gravações estáticas).
-     * Deve ser chamado fora da thread principal.
+     * Deve ser chamado APENAS em thread de fundo (Dispatchers.IO).
      */
     fun synthesizeToWavOrFail(
         text: String,
@@ -212,6 +297,7 @@ class PiperSherpaEngine(context: Context) {
         return synchronized(engineLock) {
             val tts = activeTts
                 ?: return@synchronized Result.failure(IllegalStateException("Instância OfflineTts indisponível após inicialização."))
+            val startMs = SystemClock.elapsedRealtime()
             try {
                 outputFile.parentFile?.mkdirs()
                 if (outputFile.exists()) outputFile.delete()
@@ -221,23 +307,62 @@ class PiperSherpaEngine(context: Context) {
                     sid = 0,
                     speed = safeSpeed
                 )
-                if (audio.samples.isEmpty() || audio.sampleRate <= 0) {
-                    return@synchronized Result.failure(
-                        IllegalStateException("Motor neural devolveu áudio vazio (samples=${audio.samples.size}, sr=${audio.sampleRate}).")
+                val genMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val samples = audio.samples
+                val sr = audio.sampleRate
+
+                val validationErr = validateGeneratedSamples(samples, sr)
+                if (validationErr != null) {
+                    val diagMsg = "$validationErr (runtime=sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION}, genMs=$genMs, chars=${cleanText.length})"
+                    lastInitError = diagMsg
+                    _diagnostics.value = _diagnostics.value.copy(
+                        lastSamplesCount = samples.size,
+                        lastSampleRateHz = sr,
+                        lastPeakAmplitude = 0f,
+                        lastGenTimeMs = genMs,
+                        lastTechnicalError = diagMsg
                     )
+                    Log.w(TAG, "synth_empty $diagMsg")
+                    return@synchronized Result.failure(IllegalStateException(diagMsg))
                 }
+
+                val peak = computePeakAmplitude(samples)
                 val saved = audio.save(outputFile.absolutePath)
                 if (!saved || !outputFile.exists() || outputFile.length() <= 44L) {
                     outputFile.delete()
-                    return@synchronized Result.failure(
-                        IllegalStateException("Não foi possível gravar o ficheiro WAV gerado em ${outputFile.name}.")
+                    val msg = "Não foi possível gravar o ficheiro WAV gerado (${outputFile.name})."
+                    lastInitError = msg
+                    _diagnostics.value = _diagnostics.value.copy(
+                        lastSamplesCount = samples.size,
+                        lastSampleRateHz = sr,
+                        lastPeakAmplitude = peak,
+                        lastGenTimeMs = genMs,
+                        lastTechnicalError = msg
                     )
+                    return@synchronized Result.failure(IllegalStateException(msg))
                 }
+
+                lastInitError = null
+                _diagnostics.value = _diagnostics.value.copy(
+                    lastSamplesCount = samples.size,
+                    lastSampleRateHz = sr,
+                    lastPeakAmplitude = peak,
+                    lastGenTimeMs = genMs,
+                    lastPlaybackError = null,
+                    lastTechnicalError = null
+                )
+                Log.i(TAG, "synth_ok samples=${samples.size} sr=$sr peak=${String.format(java.util.Locale.US, "%.3f", peak)} speed=$safeSpeed genMs=$genMs wavBytes=${outputFile.length()}")
                 Result.success(outputFile)
             } catch (t: Throwable) {
                 runCatching { outputFile.delete() }
-                val msg = buildDetailedError("Falha na síntese neural offline", t)
+                val genMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val msg = buildDetailedError("Falha na síntese neural offline (genMs=$genMs)", t)
                 lastInitError = msg
+                _diagnostics.value = _diagnostics.value.copy(
+                    lastGenTimeMs = genMs,
+                    lastTechnicalError = msg
+                )
+                Log.w(TAG, "synth_err $msg")
                 Result.failure(IllegalStateException(msg, t))
             }
         }
@@ -255,6 +380,7 @@ class PiperSherpaEngine(context: Context) {
         activeAssetKey = null
         initializedSampleRate = 0
         initializedSpeakers = 0
+        hasVerifiedAudioPlayback = false
         if (old != null) {
             runCatching { old.release() }
         }
@@ -262,6 +388,10 @@ class PiperSherpaEngine(context: Context) {
 
     private fun failInit(reason: String): PiperInitResult.Failed {
         lastInitError = reason
+        _diagnostics.value = _diagnostics.value.copy(
+            initResult = "Falha na inicialização",
+            lastTechnicalError = reason
+        )
         return PiperInitResult.Failed(reason)
     }
 
@@ -269,9 +399,11 @@ class PiperSherpaEngine(context: Context) {
         return try {
             System.loadLibrary("sherpa-onnx-jni")
             loadError = null
+            Log.i(TAG, "native_loaded lib=libsherpa-onnx-jni.so rt=${VoiceModelCatalog.SHERPA_ONNX_VERSION} abi=${readSupportedAbis()}")
             true
         } catch (t: Throwable) {
             loadError = "${t::class.java.simpleName}: ${t.message ?: "erro desconhecido"}"
+            Log.w(TAG, "native_load_fail $loadError")
             false
         }
     }
@@ -282,10 +414,16 @@ class PiperSherpaEngine(context: Context) {
         return "$prefix — $type: $detail"
     }
 
+    private fun readSupportedAbis(): String {
+        return Build.SUPPORTED_ABIS?.joinToString(", ").orEmpty().ifBlank { "desconhecido" }
+    }
+
     companion object {
+        private const val TAG = "IaGgVoice"
         const val DEFAULT_NOISE_SCALE = 0.667f
         const val DEFAULT_NOISE_SCALE_W = 0.8f
         const val DEFAULT_LENGTH_SCALE = 1.0f
+        const val DEFAULT_SILENCE_SCALE = 0.25f
 
         fun recommendedThreads(): Int {
             // Mantém 1–2 threads para evitar aquecimento/pressão de RAM no Itel A50 (ARMv7)
@@ -293,13 +431,54 @@ class PiperSherpaEngine(context: Context) {
             return if (cores >= 4) 2 else 1
         }
 
+        fun computePeakAmplitude(samples: FloatArray): Float {
+            var peak = 0f
+            for (s in samples) {
+                if (s.isFinite()) {
+                    val a = abs(s)
+                    if (a > peak) peak = a
+                }
+            }
+            return peak
+        }
+
+        /**
+         * Valida se o áudio gerado é realmente utilizável (não vazio, sr válido, sem NaN/silêncio absoluto).
+         * Devolve null quando válido ou uma mensagem técnica clara quando inválido.
+         */
+        fun validateGeneratedSamples(samples: FloatArray, sampleRate: Int): String? {
+            if (samples.isEmpty() || sampleRate <= 0) {
+                return "Motor neural devolveu áudio vazio (samples=${samples.size}, sr=$sampleRate)."
+            }
+            var hasFinite = false
+            var peak = 0f
+            for (s in samples) {
+                if (s.isNaN() || s.isInfinite()) {
+                    return "Motor neural devolveu amostras inválidas (NaN/Inf, samples=${samples.size}, sr=$sampleRate)."
+                }
+                hasFinite = true
+                val a = abs(s)
+                if (a > peak) peak = a
+            }
+            if (!hasFinite || peak < 0.0001f) {
+                return "Motor neural devolveu apenas silêncio (samples=${samples.size}, sr=$sampleRate, peak=$peak)."
+            }
+            return null
+        }
+
         fun findOnnxFile(modelDir: File): File? {
             if (!modelDir.exists() || !modelDir.isDirectory) return null
             val preferred = File(modelDir, VoiceModelCatalog.defaultModel.onnxFileName)
-            if (preferred.isFile && preferred.length() > 1_000_000L) return preferred
+            if (preferred.isFile && preferred.length() > 1_000_000L && preferred.canRead()) return preferred
             return modelDir.walkTopDown()
                 .maxDepth(3)
-                .firstOrNull { it.isFile && it.name.endsWith(".onnx", ignoreCase = true) && it.length() > 1_000_000L }
+                .firstOrNull {
+                    it.isFile &&
+                        !it.absolutePath.contains(".extract_staging") &&
+                        it.name.endsWith(".onnx", ignoreCase = true) &&
+                        it.length() > 1_000_000L &&
+                        it.canRead()
+                }
         }
 
         fun findModelAssets(modelDir: File): PiperModelAssets {
@@ -316,27 +495,51 @@ class PiperSherpaEngine(context: Context) {
             val onnx = findOnnxFile(modelDir)
             val searchRoot = onnx?.parentFile ?: modelDir
             val tokens = File(searchRoot, VoiceModelCatalog.defaultModel.tokensFileName)
-                .takeIf { it.isFile && it.length() > 0L }
+                .takeIf { it.isFile && it.length() > 0L && it.canRead() }
                 ?: modelDir.walkTopDown().maxDepth(3)
-                    .firstOrNull { it.isFile && it.name == VoiceModelCatalog.defaultModel.tokensFileName && it.length() > 0L }
+                    .firstOrNull {
+                        it.isFile &&
+                            !it.absolutePath.contains(".extract_staging") &&
+                            it.name == VoiceModelCatalog.defaultModel.tokensFileName &&
+                            it.length() > 0L &&
+                            it.canRead()
+                    }
 
             val configJson = File(searchRoot, VoiceModelCatalog.defaultModel.configJsonFileName)
-                .takeIf { it.isFile && it.length() > 0L }
+                .takeIf { it.isFile && it.length() > 0L && it.canRead() }
                 ?: modelDir.walkTopDown().maxDepth(3)
-                    .firstOrNull { it.isFile && it.name.endsWith(".onnx.json", ignoreCase = true) && it.length() > 0L }
+                    .firstOrNull {
+                        it.isFile &&
+                            !it.absolutePath.contains(".extract_staging") &&
+                            it.name.endsWith(".onnx.json", ignoreCase = true) &&
+                            it.length() > 0L &&
+                            it.canRead()
+                    }
 
             val espeakDir = File(searchRoot, VoiceModelCatalog.defaultModel.espeakDataDirName)
-                .takeIf { it.isDirectory }
+                .takeIf { it.isDirectory && it.canRead() }
                 ?: modelDir.walkTopDown().maxDepth(3)
-                    .firstOrNull { it.isDirectory && it.name == VoiceModelCatalog.defaultModel.espeakDataDirName }
+                    .firstOrNull {
+                        it.isDirectory &&
+                            !it.absolutePath.contains(".extract_staging") &&
+                            it.name == VoiceModelCatalog.defaultModel.espeakDataDirName &&
+                            it.canRead()
+                    }
+
+            fun checkFile(dir: File, rel: String): Boolean {
+                val f = File(dir, rel)
+                return f.isFile && f.length() > 0L && f.canRead()
+            }
 
             val hasCoreEspeak = espeakDir != null &&
-                File(espeakDir, "phontab").isFile &&
-                File(espeakDir, "phondata").isFile &&
-                File(espeakDir, "phonindex").isFile
+                checkFile(espeakDir, "phontab") &&
+                checkFile(espeakDir, "phondata") &&
+                checkFile(espeakDir, "phonindex") &&
+                checkFile(espeakDir, "intonations")
 
             val hasPtDict = espeakDir != null &&
-                (File(espeakDir, "pt_dict").isFile || File(espeakDir, "lang/roa/pt").isFile)
+                checkFile(espeakDir, "pt_dict") &&
+                checkFile(espeakDir, "lang/roa/pt")
 
             val missing = buildList {
                 if (onnx == null) add("pt_PT-tugao-medium.onnx")
@@ -344,8 +547,8 @@ class PiperSherpaEngine(context: Context) {
                 if (espeakDir == null) {
                     add("espeak-ng-data")
                 } else {
-                    if (!hasCoreEspeak) add("espeak-ng-data (phontab/phondata/phonindex)")
-                    if (!hasPtDict) add("espeak-ng-data/pt_dict")
+                    if (!hasCoreEspeak) add("espeak-ng-data (phontab/phondata/phonindex/intonations)")
+                    if (!hasPtDict) add("espeak-ng-data (pt_dict/lang/roa/pt)")
                 }
             }
             return PiperModelAssets(
@@ -354,7 +557,8 @@ class PiperSherpaEngine(context: Context) {
                 espeakDataDir = espeakDir,
                 configJsonFile = configJson,
                 hasPortugueseDict = hasPtDict,
-                missingItems = missing
+                missingItems = missing,
+                onnxSizeBytes = onnx?.length() ?: 0L
             )
         }
     }

@@ -100,6 +100,7 @@ fun IaIiApp(
     val failureMemories by viewModel.failureMemories.collectAsStateWithLifecycle()
     val audioInputSnapshot by viewModel.audioInputSnapshot.collectAsStateWithLifecycle()
     val voiceModelStatus by viewModel.voiceModelStatus.collectAsStateWithLifecycle()
+    val voiceDiagnostics by viewModel.voiceDiagnostics.collectAsStateWithLifecycle()
     val activeVoiceEngineLabel by viewModel.activeVoiceEngineLabel.collectAsStateWithLifecycle()
     val nativeVoices by viewModel.nativeVoices.collectAsStateWithLifecycle()
     val voiceFallbackNotice by viewModel.voiceFallbackNotice.collectAsStateWithLifecycle()
@@ -122,6 +123,7 @@ fun IaIiApp(
             isSpeaking = isVoiceSpeaking,
             nativeVoices = nativeVoices,
             modelStatus = voiceModelStatus,
+            diagnostics = voiceDiagnostics,
             onDismiss = viewModel::closeVoiceMotor,
             onSelectMode = viewModel::setVoicePreferredMode,
             onSelectNativeVoice = viewModel::setVoiceSelectedNativeName,
@@ -132,6 +134,8 @@ fun IaIiApp(
             onRestoreDefaults = viewModel::restoreDefaultVoiceMotor,
             onStartDownload = viewModel::startVoiceModelDownload,
             onCancelDownload = viewModel::cancelVoiceModelDownload,
+            onVerifyModel = viewModel::verifyVoiceModel,
+            onRepairModel = viewModel::repairVoiceModel,
             onDeleteModel = viewModel::deleteVoiceModel
         )
     }

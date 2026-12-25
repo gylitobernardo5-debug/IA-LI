@@ -222,10 +222,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build-logs dist-apk app/libs
-          AAR_PATH="app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
-          EXPECTED_SHA="0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+          AAR_PATH="app/libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+          EXPECTED_SHA="b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
           if [ ! -s "$AAR_PATH" ] || [ "$(sha256sum "$AAR_PATH" | awk '{print $1}')" != "$EXPECTED_SHA" ]; then
-            curl -fSL --retry 4 --retry-delay 5 -o "${AAR_PATH}.tmp" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+            curl -fSL --retry 4 --retry-delay 5 -o "${AAR_PATH}.tmp" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
             mv "${AAR_PATH}.tmp" "$AAR_PATH"
             test "$(sha256sum "$AAR_PATH" | awk '{print $1}')" = "$EXPECTED_SHA"
           fi
@@ -272,7 +272,18 @@ jobs:
                       sys.exit(f"APK contains native libs {abis} but is missing armeabi-v7a!")
                   if "lib/armeabi-v7a/libsherpa-onnx-jni.so" not in names:
                       sys.exit("MANDATORY lib/armeabi-v7a/libsherpa-onnx-jni.so missing from APK!")
-                  print("armeabi-v7a libsherpa-onnx-jni.so VERIFIED.")
+                  so_bytes = zf.read("lib/armeabi-v7a/libsherpa-onnx-jni.so")
+                  if len(so_bytes) < 5_000_000 or so_bytes[:4] != b"\x7fELF" or so_bytes[4] != 1:
+                      sys.exit("Invalid ELF32 lib/armeabi-v7a/libsherpa-onnx-jni.so inside APK!")
+                  import struct
+                  if struct.unpack_from("<H", so_bytes, 18)[0] != 40:
+                      sys.exit("Wrong e_machine for armeabi-v7a libsherpa-onnx-jni.so!")
+                  for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+                      if marker not in so_bytes:
+                          sys.exit(f"Missing espeak-ng marker {marker!r} inside APK lib/armeabi-v7a/libsherpa-onnx-jni.so!")
+                  if b"phoneme_codepoints is empty" in so_bytes:
+                      sys.exit("Regression: libsherpa-onnx-jni.so lacks built-in espeak-ng frontend!")
+                  print("armeabi-v7a libsherpa-onnx-jni.so (ELF32 EM_ARM + espeak-ng/phontab/pt_dict) VERIFIED.")
               else:
                   sys.exit("No native .so libraries found inside APK — libsherpa-onnx-jni.so is missing!")
           print(f"APK integrity verified: {apk} ({size} bytes)")

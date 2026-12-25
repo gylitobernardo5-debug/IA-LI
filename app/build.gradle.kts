@@ -135,7 +135,7 @@ dependencies {
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
-  implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
+  implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
   implementation(libs.commons.compress)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

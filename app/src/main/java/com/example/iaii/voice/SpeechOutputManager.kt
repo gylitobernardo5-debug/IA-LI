@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 
@@ -203,7 +204,7 @@ class SpeechOutputManager(
     }
 
     fun speak(message: String) {
-        val clean = message.trim().take(420)
+        val clean = message.trim().take(900)
         if (clean.isBlank()) return
 
         val settings = preferencesRepository?.settings?.value
@@ -233,7 +234,7 @@ class SpeechOutputManager(
             return
         }
 
-        // 3) Modo neural offline (Tugão / sherpa-onnx v2.0.4) — extrai se necessário e gera áudio NOVO fora da UI thread
+        // 3) Modo neural offline (Tugão / sherpa-onnx v1.13.8) — extrai se necessário e gera áudio NOVO fora da UI thread
         if (preferredMode == "neural_offline") {
             val engine = piperEngine
             val manager = voiceModelManager
@@ -281,46 +282,51 @@ class SpeechOutputManager(
         stopAudioOnly()
         speakJob = scope.launch {
             _activeEngineLabel.value = "A preparar Tugão Neural (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})…"
+            manager.setStatePreparingEngine()
             notifySpeaking(true, clean)
 
-            val result: Result<File> = withContext(Dispatchers.IO) {
-                val modelDir = manager.getModelDirectory()
-                val nativeStatus = engine.checkNativeLibrary()
-                if (nativeStatus is PiperRuntimeStatus.Unavailable) {
-                    return@withContext Result.failure(IllegalStateException(nativeStatus.reason))
-                }
-
-                // Se o arquivo .tar.bz2 já foi descarregado, preserva-o e extrai automaticamente
-                val assets = PiperSherpaEngine.findModelAssets(modelDir)
-                if (!assets.allReady) {
-                    val extracted = manager.ensureExtracted()
-                    if (extracted.isFailure) {
-                        return@withContext Result.failure(
-                            extracted.exceptionOrNull()
-                                ?: IllegalStateException("Modelo Tugão ainda não está instalado nem extraído.")
-                        )
+            val result: Result<File> = withTimeoutOrNull(NEURAL_SYNTH_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    val modelDir = manager.getModelDirectory()
+                    val nativeStatus = engine.checkNativeLibrary()
+                    if (nativeStatus is PiperRuntimeStatus.Unavailable) {
+                        return@withContext Result.failure(IllegalStateException(nativeStatus.reason))
                     }
-                }
 
-                val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
-                engine.synthesizeToWavOrFail(
-                    text = clean,
-                    modelDir = modelDir,
-                    speechRate = speechRate,
-                    outputFile = outFile
-                )
-            }
+                    // Se o arquivo .tar.bz2 já foi descarregado, preserva-o e extrai por blocos em background
+                    val assets = PiperSherpaEngine.findModelAssets(modelDir)
+                    if (!assets.allReady) {
+                        val extracted = manager.ensureExtracted()
+                        if (extracted.isFailure) {
+                            return@withContext Result.failure(
+                                extracted.exceptionOrNull()
+                                    ?: IllegalStateException("Modelo Tugão ainda não está instalado nem extraído.")
+                            )
+                        }
+                    }
+
+                    manager.setStatePreparingEngine()
+                    val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
+                    engine.synthesizeToWavOrFail(
+                        text = clean,
+                        modelDir = modelDir,
+                        speechRate = speechRate,
+                        outputFile = outFile
+                    )
+                }
+            } ?: Result.failure(
+                IllegalStateException("Tempo limite excedido (${NEURAL_SYNTH_TIMEOUT_MS / 1000}s) ao preparar/sintetizar no motor neural. Interface recuperada.")
+            )
 
             result.onSuccess { wav ->
                 _fallbackNotice.value = null
-                _activeEngineLabel.value = "Neural Offline activo (Tugão • sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})"
-                manager.refreshStatus()
-                playAudioAsync(wav, clean)
+                _activeEngineLabel.value = "Neural Offline (Tugão • sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})"
+                playAudioAsync(wav, clean, isNeural = true)
             }.onFailure { err ->
                 val exactError = err.message ?: "Erro desconhecido no motor neural offline."
                 _fallbackNotice.value = "$exactError A usar Android TTS Masculino como alternativa."
                 _activeEngineLabel.value = "Android TTS Masculino (alternativa)"
-                manager.refreshStatus()
+                manager.setStateFailure(exactError)
                 onSpeechError?.invoke("Motor neural indisponível: $exactError")
                 speakNativeInternal(clean)
             }
@@ -452,7 +458,7 @@ class SpeechOutputManager(
         }
     }
 
-    private fun playAudioAsync(file: File, utteranceText: String) {
+    private fun playAudioAsync(file: File, utteranceText: String, isNeural: Boolean = false) {
         try {
             currentAudioFile = file
             val player = MediaPlayer().apply {
@@ -465,20 +471,35 @@ class SpeechOutputManager(
                 setDataSource(file.absolutePath)
                 setOnPreparedListener { mp ->
                     try {
+                        if (isNeural) {
+                            piperEngine?.markAudioPlaybackVerified()
+                            voiceModelManager?.setStatePlaying(true)
+                        }
                         notifySpeaking(true, utteranceText)
                         mp.start()
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        val err = "Erro ao iniciar reprodução: ${e.localizedMessage ?: "desconhecido"}"
+                        if (isNeural) {
+                            piperEngine?.recordPlaybackError(err)
+                            voiceModelManager?.setStateFailure(err)
+                        }
                         releasePlayer()
                         notifySpeaking(false, "")
                     }
                 }
                 setOnCompletionListener {
                     releasePlayer()
+                    if (isNeural) voiceModelManager?.setStatePlaying(false)
                     notifySpeaking(false, "")
                 }
-                setOnErrorListener { _, _, _ ->
+                setOnErrorListener { _, what, extra ->
+                    val err = "Falha no leitor de áudio (what=$what, extra=$extra)."
+                    if (isNeural) {
+                        piperEngine?.recordPlaybackError(err)
+                        voiceModelManager?.setStateFailure(err)
+                    }
                     releasePlayer()
-                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz.")
+                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz ($what/$extra).")
                     notifySpeaking(false, "")
                     true
                 }
@@ -486,8 +507,13 @@ class SpeechOutputManager(
             }
             mediaPlayer = player
         } catch (e: Exception) {
+            val err = "Erro no leitor de voz: ${e.localizedMessage ?: "formato inválido"}"
+            if (isNeural) {
+                piperEngine?.recordPlaybackError(err)
+                voiceModelManager?.setStateFailure(err)
+            }
             releasePlayer()
-            onSpeechError?.invoke("Erro no leitor de voz: ${e.localizedMessage ?: "formato inválido"}")
+            onSpeechError?.invoke(err)
             notifySpeaking(false, "")
         }
     }
@@ -520,6 +546,7 @@ class SpeechOutputManager(
         speakJob?.cancel()
         speakJob = null
         stopAudioOnly()
+        voiceModelManager?.setStatePlaying(false)
         notifySpeaking(false, "")
     }
 
@@ -571,8 +598,9 @@ class SpeechOutputManager(
     }
 
     companion object {
+        const val NEURAL_SYNTH_TIMEOUT_MS = 45_000L
         const val DEFAULT_TEST_PHRASE =
-            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer."
+            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer e vamos tratar disso."
         const val DEFAULT_SPEECH_RATE = 0.96f
         const val DEFAULT_PITCH = 0.86f
 

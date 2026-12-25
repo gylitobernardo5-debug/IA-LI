@@ -95,6 +95,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     val audioInputSnapshot: StateFlow<AudioInputSnapshot> = container.audioInputManager.snapshot
     val voiceModelStatus: StateFlow<VoiceModelStatus> = container.voiceModelManager.status
+    val voiceDiagnostics: StateFlow<com.example.iaii.voice.VoiceDiagnostics> = container.voiceModelManager.diagnostics
     val activeVoiceEngineLabel: StateFlow<String> = container.speechOutputManager.activeEngineLabel
     val nativeVoices: StateFlow<List<NativeVoiceOption>> = container.speechOutputManager.availableNativeVoices
     val voiceFallbackNotice: StateFlow<String?> = container.speechOutputManager.fallbackNotice
@@ -710,9 +711,10 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     // --- Motor de Voz (Neural offline / Masculino nativo / API externa) ---
 
     fun openVoiceMotor() {
-        container.voiceModelManager.refreshStatus()
-        container.speechOutputManager.loadNativeVoicesAsync()
+        // Abre imediatamente sem bloquear a thread principal (evita ANR no Itel A50)
         _showVoiceMotorSheet.value = true
+        container.voiceModelManager.refreshStatusAsync()
+        container.speechOutputManager.loadNativeVoicesAsync()
     }
 
     fun closeVoiceMotor() {
@@ -760,6 +762,14 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun startVoiceModelDownload() {
         container.voiceModelManager.startDownload()
+    }
+
+    fun verifyVoiceModel() {
+        container.voiceModelManager.verifyModelAsync()
+    }
+
+    fun repairVoiceModel() {
+        container.voiceModelManager.repairModelAsync()
     }
 
     fun cancelVoiceModelDownload() {

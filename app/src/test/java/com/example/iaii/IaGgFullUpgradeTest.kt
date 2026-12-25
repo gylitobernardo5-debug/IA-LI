@@ -286,10 +286,10 @@ class IaGgFullUpgradeTest {
     @Test
     fun sherpaOnnxCatalogAndModelAssetVerificationWorkAccurately() {
         assertEquals(
-            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer.",
+            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer e vamos tratar disso.",
             SpeechOutputManager.DEFAULT_TEST_PHRASE
         )
-        assertEquals("2.0.4", VoiceModelCatalog.SHERPA_ONNX_VERSION)
+        assertEquals("1.13.8", VoiceModelCatalog.SHERPA_ONNX_VERSION)
         assertEquals(64, VoiceModelCatalog.SHERPA_ONNX_AAR_SHA256.length)
         assertEquals(64, VoiceModelCatalog.TUGAO_ARCHIVE_SHA256.length)
 
@@ -307,12 +307,33 @@ class IaGgFullUpgradeTest {
             File(espeak, "phontab").writeBytes(byteArrayOf(1))
             File(espeak, "phondata").writeBytes(byteArrayOf(1))
             File(espeak, "phonindex").writeBytes(byteArrayOf(1))
+            File(espeak, "intonations").writeBytes(byteArrayOf(1))
             File(espeak, "pt_dict").writeBytes(byteArrayOf(1))
+            val langRoa = File(espeak, "lang/roa").apply { mkdirs() }
+            File(langRoa, "pt").writeText("name portuguese\n")
 
             val ready = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
             assertTrue(ready.allReady)
             assertTrue(ready.hasPortugueseDict)
             assertTrue(ready.missingItems.isEmpty())
+
+            // Ficheiro intonations em falta -> inválido
+            File(espeak, "intonations").delete()
+            val missingIntonations = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
+            assertFalse(missingIntonations.allReady)
+            File(espeak, "intonations").writeBytes(byteArrayOf(1))
+
+            // Ficheiro pt_dict em falta -> inválido
+            File(espeak, "pt_dict").delete()
+            val missingPtDict = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
+            assertFalse(missingPtDict.allReady)
+            assertFalse(missingPtDict.hasPortugueseDict)
+            File(espeak, "pt_dict").writeBytes(byteArrayOf(1))
+
+            // tokens.txt em falta -> inválido
+            File(tempDir, "tokens.txt").delete()
+            val missingTokens = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
+            assertFalse(missingTokens.allReady)
         } finally {
             tempDir.deleteRecursively()
         }
@@ -350,5 +371,130 @@ class IaGgFullUpgradeTest {
         }
         composeRule.onNodeWithTag("voice_model_extract_button").performScrollTo().assertIsDisplayed().performClick()
         assertTrue(extractClicked)
+    }
+
+    @Test
+    fun cleanupTempArtifactsRemovesStagingAndPartWhilePreservingArchive() {
+        val tempDir = java.nio.file.Files.createTempDirectory("iagg_cleanup_test_").toFile()
+        try {
+            val archive = File(tempDir, VoiceModelCatalog.defaultModel.archiveFileName).apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val part = File(tempDir, "model.tar.bz2.part").apply { writeBytes(byteArrayOf(4)) }
+            val tmp = File(tempDir, "audio.tmp").apply { writeBytes(byteArrayOf(5)) }
+            val staging = File(tempDir, VoiceModelManager.STAGING_DIR_NAME).apply { mkdirs() }
+            File(staging, "partial.onnx").writeBytes(byteArrayOf(6))
+
+            VoiceModelManager.cleanupTempArtifacts(tempDir)
+
+            assertTrue("Archive .tar.bz2 must be preserved", archive.exists())
+            assertFalse("Staging dir must be cleaned", staging.exists())
+            assertFalse(".part temp file must be cleaned", part.exists())
+            assertFalse(".tmp temp file must be cleaned", tmp.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptArchiveExtractionFailsCleanlyWithoutCrash() {
+        val tempDir = java.nio.file.Files.createTempDirectory("iagg_corrupt_test_").toFile()
+        try {
+            val badArchive = File(tempDir, "corrupt.tar.bz2").apply { writeText("isto nao e bzip2 valido") }
+            val target = File(tempDir, "out")
+            var threw = false
+            try {
+                VoiceModelManager.extractTarBz2Archive(badArchive, target)
+            } catch (_: Exception) {
+                threw = true
+            }
+            assertTrue("Corrupt archive must fail cleanly with exception", threw)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun validateGeneratedSamplesRejectsEmptyInvalidAndSilence() {
+        val emptyErr = com.example.iaii.voice.PiperSherpaEngine.validateGeneratedSamples(FloatArray(0), 0)
+        assertNotNull(emptyErr)
+        assertTrue(emptyErr!!.contains("samples=0"))
+
+        val zeroSrErr = com.example.iaii.voice.PiperSherpaEngine.validateGeneratedSamples(floatArrayOf(0.5f, -0.5f), 0)
+        assertNotNull(zeroSrErr)
+
+        val nanErr = com.example.iaii.voice.PiperSherpaEngine.validateGeneratedSamples(floatArrayOf(0.1f, Float.NaN), 22050)
+        assertNotNull(nanErr)
+        assertTrue(nanErr!!.contains("NaN"))
+
+        val silenceErr = com.example.iaii.voice.PiperSherpaEngine.validateGeneratedSamples(FloatArray(200) { 0f }, 22050)
+        assertNotNull(silenceErr)
+        assertTrue(silenceErr!!.contains("silêncio"))
+
+        val valid = com.example.iaii.voice.PiperSherpaEngine.validateGeneratedSamples(floatArrayOf(0.0f, 0.25f, -0.35f, 0.1f), 22050)
+        assertEquals(null, valid)
+    }
+
+    @Test
+    fun voiceMotorDialogHandlesDeleteConfirmationDiagnosticsAndVerifyRepair() {
+        var deleted = false
+        var verified = false
+        var repaired = false
+
+        composeRule.setContent {
+            IaIiTheme {
+                VoiceMotorDialog(
+                    settings = UserSettings(),
+                    activeEngineLabel = "Android TTS Masculino (alternativa)",
+                    fallbackNotice = "Motor neural devolveu áudio vazio (samples=0, sr=0).",
+                    isSpeaking = false,
+                    nativeVoices = emptyList(),
+                    modelStatus = VoiceModelStatus(
+                        state = com.example.iaii.voice.VoiceModelState.READY,
+                        extractedReady = true
+                    ),
+                    diagnostics = com.example.iaii.voice.VoiceDiagnostics(
+                        deviceAbi = "armeabi-v7a",
+                        runtimeVersion = "sherpa-onnx 1.13.8 (espeak-ng embutido)",
+                        assetsStatus = "ONNX 60.3 MB, tokens.txt OK, espeak-ng-data OK (pt_dict/roa/pt OK)",
+                        initResult = "OK (22050 Hz, 1 speakers)",
+                        lastSamplesCount = 0,
+                        lastSampleRateHz = 0,
+                        lastTechnicalError = "Teste diagnóstico"
+                    ),
+                    onDismiss = {},
+                    onSelectMode = {},
+                    onSelectNativeVoice = {},
+                    onSpeechRateChange = {},
+                    onPitchChange = {},
+                    onTestPhrase = {},
+                    onStopPlayback = {},
+                    onRestoreDefaults = {},
+                    onStartDownload = {},
+                    onCancelDownload = {},
+                    onVerifyModel = { verified = true },
+                    onRepairModel = { repaired = true },
+                    onDeleteModel = { deleted = true }
+                )
+            }
+        }
+
+        // Botões Verificar e Reparar
+        composeRule.onNodeWithTag("voice_model_verify_button").performScrollTo().assertIsDisplayed().performClick()
+        assertTrue(verified)
+        composeRule.onNodeWithTag("voice_model_repair_button").performScrollTo().assertIsDisplayed().performClick()
+        assertTrue(repaired)
+
+        // Detalhes técnicos expansíveis
+        composeRule.onNodeWithTag("voice_motor_diagnostics_toggle").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("voice_motor_diagnostics_panel").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("ABI do dispositivo: armeabi-v7a").assertIsDisplayed()
+
+        // Apagar modelo exige confirmação (cancelar não apaga; confirmar apaga)
+        composeRule.onNodeWithTag("voice_model_delete_button").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("voice_model_delete_cancel_button").performClick()
+        assertFalse(deleted)
+
+        composeRule.onNodeWithTag("voice_model_delete_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("voice_model_delete_confirm_button").performClick()
+        assertTrue(deleted)
     }
 }

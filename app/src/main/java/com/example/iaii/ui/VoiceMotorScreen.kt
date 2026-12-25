@@ -17,12 +17,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -35,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +55,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.iaii.storage.UserSettings
 import com.example.iaii.voice.NativeVoiceOption
 import com.example.iaii.voice.SpeechOutputManager
+import com.example.iaii.voice.VoiceDiagnostics
+import com.example.iaii.voice.VoiceModelCatalog
 import com.example.iaii.voice.VoiceModelManager
 import com.example.iaii.voice.VoiceModelState
 import com.example.iaii.voice.VoiceModelStatus
@@ -63,6 +71,7 @@ fun VoiceMotorDialog(
     isSpeaking: Boolean,
     nativeVoices: List<NativeVoiceOption>,
     modelStatus: VoiceModelStatus,
+    diagnostics: VoiceDiagnostics = VoiceDiagnostics(),
     onDismiss: () -> Unit,
     onSelectMode: (String) -> Unit,
     onSelectNativeVoice: (String) -> Unit,
@@ -73,9 +82,44 @@ fun VoiceMotorDialog(
     onRestoreDefaults: () -> Unit,
     onStartDownload: () -> Unit,
     onCancelDownload: () -> Unit,
+    onVerifyModel: () -> Unit = {},
+    onRepairModel: () -> Unit = {},
     onDeleteModel: () -> Unit
 ) {
     var phraseText by remember { mutableStateOf(SpeechOutputManager.DEFAULT_TEST_PHRASE) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Apagar modelo Tugão?") },
+            text = {
+                Text(
+                    "Esta acção remove o arquivo ${modelStatus.spec.archiveFileName} e todos os ficheiros extraídos do dispositivo. Terás de descarregar novamente (~${VoiceModelManager.formatMb(modelStatus.spec.approximateSizeBytes)}) para voltar a usar a voz neural offline."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeleteModel()
+                    },
+                    modifier = Modifier.testTag("voice_model_delete_confirm_button")
+                ) {
+                    Text("Apagar")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteConfirm = false },
+                    modifier = Modifier.testTag("voice_model_delete_cancel_button")
+                ) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -225,7 +269,10 @@ fun VoiceMotorDialog(
                         modifier = Modifier.testTag("voice_motor_rate_slider")
                     )
                     val pitchText = String.format(Locale.US, "%.2f", settings.voicePitch)
-                    Text("Tonalidade (Pitch): $pitchText", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "Tonalidade (Pitch — apenas no Android TTS): $pitchText",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                     Slider(
                         value = settings.voicePitch,
                         onValueChange = onPitchChange,
@@ -275,18 +322,28 @@ fun VoiceMotorDialog(
                     }
                     if (modelStatus.state == VoiceModelState.DOWNLOADING ||
                         modelStatus.state == VoiceModelState.VERIFYING ||
-                        modelStatus.state == VoiceModelState.EXTRACTING
+                        modelStatus.state == VoiceModelState.EXTRACTING ||
+                        modelStatus.state == VoiceModelState.PREPARING_ENGINE
                     ) {
-                        LinearProgressIndicator(
-                            progress = { modelStatus.progressPercent / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                        )
-                        val progressLabel = if (modelStatus.state == VoiceModelState.EXTRACTING) {
-                            "${modelStatus.progressPercent}% (A extrair ficheiros do modelo…)"
+                        if (modelStatus.state == VoiceModelState.PREPARING_ENGINE) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                            )
                         } else {
-                            "${modelStatus.progressPercent}% (${VoiceModelManager.formatMb(modelStatus.downloadedBytes)} / ${VoiceModelManager.formatMb(modelStatus.totalBytes)})"
+                            LinearProgressIndicator(
+                                progress = { modelStatus.progressPercent / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                            )
+                        }
+                        val progressLabel = when (modelStatus.state) {
+                            VoiceModelState.EXTRACTING -> "${modelStatus.progressPercent}% (A extrair ficheiros do modelo…)"
+                            VoiceModelState.VERIFYING -> "${modelStatus.progressPercent}% (A verificar integridade…)"
+                            VoiceModelState.PREPARING_ENGINE -> "A preparar motor neural OfflineTts…"
+                            else -> "${modelStatus.progressPercent}% (${VoiceModelManager.formatMb(modelStatus.downloadedBytes)} / ${VoiceModelManager.formatMb(modelStatus.totalBytes)})"
                         }
                         Text(
                             text = progressLabel,
@@ -326,12 +383,20 @@ fun VoiceMotorDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val isBusy = modelStatus.state == VoiceModelState.DOWNLOADING ||
+                        modelStatus.state == VoiceModelState.VERIFYING ||
+                        modelStatus.state == VoiceModelState.EXTRACTING ||
+                        modelStatus.state == VoiceModelState.PREPARING_ENGINE
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         when (modelStatus.state) {
-                            VoiceModelState.DOWNLOADING, VoiceModelState.VERIFYING, VoiceModelState.EXTRACTING -> {
+                            VoiceModelState.DOWNLOADING,
+                            VoiceModelState.VERIFYING,
+                            VoiceModelState.EXTRACTING,
+                            VoiceModelState.PREPARING_ENGINE -> {
                                 OutlinedButton(
                                     onClick = onCancelDownload,
                                     modifier = Modifier
@@ -342,7 +407,7 @@ fun VoiceMotorDialog(
                                 ) {
                                     Icon(Icons.Filled.Stop, contentDescription = null)
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (modelStatus.state == VoiceModelState.EXTRACTING) "Cancelar" else "Cancelar transferência")
+                                    Text(if (modelStatus.state == VoiceModelState.DOWNLOADING) "Cancelar transferência" else "Cancelar")
                                 }
                             }
                             VoiceModelState.ARCHIVE_ONLY -> {
@@ -359,7 +424,7 @@ fun VoiceMotorDialog(
                                     Text("Extrair modelo existente")
                                 }
                                 OutlinedButton(
-                                    onClick = onDeleteModel,
+                                    onClick = { showDeleteConfirm = true },
                                     modifier = Modifier
                                         .height(48.dp)
                                         .testTag("voice_model_delete_button"),
@@ -368,9 +433,9 @@ fun VoiceMotorDialog(
                                     Icon(Icons.Filled.Delete, contentDescription = "Apagar modelo")
                                 }
                             }
-                            VoiceModelState.INSTALLED -> {
+                            VoiceModelState.READY, VoiceModelState.PLAYING -> {
                                 OutlinedButton(
-                                    onClick = onDeleteModel,
+                                    onClick = { showDeleteConfirm = true },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
@@ -394,6 +459,100 @@ fun VoiceMotorDialog(
                                     Icon(Icons.Filled.Download, contentDescription = null)
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(if (modelStatus.state == VoiceModelState.ERROR) "Tentar novamente" else "Instalar modelo Tugão")
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onVerifyModel,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("voice_model_verify_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Filled.Verified, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verificar modelo")
+                        }
+                        OutlinedButton(
+                            onClick = onRepairModel,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("voice_model_repair_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Filled.Build, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reparar modelo")
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    OutlinedButton(
+                        onClick = { showDiagnostics = !showDiagnostics },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("voice_motor_diagnostics_toggle"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showDiagnostics) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = null
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (showDiagnostics) "Ocultar detalhes técnicos" else "Ver detalhes técnicos")
+                    }
+
+                    if (showDiagnostics) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                                .testTag("voice_motor_diagnostics_panel")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("ABI do dispositivo: ${diagnostics.deviceAbi}", style = MaterialTheme.typography.bodySmall)
+                                Text("Runtime: ${diagnostics.runtimeVersion}", style = MaterialTheme.typography.bodySmall)
+                                Text("Ficheiros: ${diagnostics.assetsStatus}", style = MaterialTheme.typography.bodySmall)
+                                Text("Inicialização: ${diagnostics.initResult}", style = MaterialTheme.typography.bodySmall)
+                                val peakText = String.format(Locale.US, "%.4f", diagnostics.lastPeakAmplitude)
+                                Text(
+                                    "Última síntese: samples=${diagnostics.lastSamplesCount}, sr=${diagnostics.lastSampleRateHz} Hz, pico=$peakText",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "Tempos: prep=${diagnostics.lastPrepTimeMs} ms, geração=${diagnostics.lastGenTimeMs} ms",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (!diagnostics.lastPlaybackError.isNullOrBlank()) {
+                                    Text(
+                                        "Erro de reprodução: ${diagnostics.lastPlaybackError}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                if (!diagnostics.lastTechnicalError.isNullOrBlank()) {
+                                    Text(
+                                        "Causa exacta: ${diagnostics.lastTechnicalError}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
                                 }
                             }
                         }
@@ -427,7 +586,7 @@ fun VoiceMotorDialog(
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        text = "Nota honesta: o modelo Piper Tugão medium (pt-PT masculino) não suporta tags de respiração. A geração de áudio usa sherpa-onnx 2.0.4 (libsherpa-onnx-jni.so) offline; só mostra \"Neural Offline activo\" após inicialização e síntese bem-sucedidas. Em caso de falha no dispositivo, o erro exacto é exibido e a IA GG usa o Android TTS Masculino como alternativa.",
+                        text = "Nota honesta: o modelo Piper Tugão medium (pt-PT masculino) não suporta tags de respiração. A geração de áudio usa sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION} (espeak-ng embutido em libsherpa-onnx-jni.so) offline; só mostra \"Neural Offline activo\" após inicialização, validação das amostras e reprodução real. O ajuste de tonalidade (Pitch) aplica-se apenas ao Android TTS. Em caso de falha no dispositivo, a causa exacta aparece nos detalhes técnicos e a IA GG usa o Android TTS Masculino como alternativa.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -23,14 +23,14 @@ concurrency:
 env:
   JAVA_VERSION: "21"
   GRADLE_VERSION: "9.3.1"
-  SHERPA_ONNX_VERSION: "2.0.4"
-  SHERPA_ONNX_AAR_NAME: "sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
-  SHERPA_ONNX_AAR_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
-  SHERPA_ONNX_AAR_SHA256: "0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+  SHERPA_ONNX_VERSION: "1.13.8"
+  SHERPA_ONNX_AAR_NAME: "sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+  SHERPA_ONNX_AAR_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+  SHERPA_ONNX_AAR_SHA256: "b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
 
 jobs:
   build-and-verify:
-    name: Build, Verify & Test IA GG APK (armeabi-v7a + sherpa-onnx 2.0.4)
+    name: Build, Verify & Test IA GG APK (armeabi-v7a + sherpa-onnx 1.13.8 espeak-ng)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -118,7 +118,7 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
-      - name: 5. Ensure official sherpa-onnx 2.0.4 AAR (SHA-256 verified)
+      - name: 5. Ensure official sherpa-onnx 1.13.8 AAR (espeak-ng + SHA-256 verified)
         id: ensure_sherpa
         shell: bash
         run: |
@@ -165,10 +165,15 @@ jobs:
               e_machine = struct.unpack_from("<H", so_bytes, 18)[0]
               if ei_class != 1 or e_machine != 40:
                   sys.exit(f"ERROR: Wrong ELF architecture for armeabi-v7a (class={ei_class*32}-bit, e_machine={e_machine})")
+              for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+                  if marker not in so_bytes:
+                      sys.exit(f"ERROR: Missing espeak-ng marker {marker!r} inside AAR armeabi-v7a libsherpa-onnx-jni.so!")
+              if b"phoneme_codepoints is empty" in so_bytes:
+                  sys.exit("ERROR: Regression — AAR libsherpa-onnx-jni.so lacks built-in espeak-ng frontend (v2.0.x bug)!")
               with zipfile.ZipFile(io.BytesIO(z.read("classes.jar")), "r") as jz:
                   if "com/k2fsa/sherpa/onnx/OfflineTts.class" not in jz.namelist():
                       sys.exit("ERROR: OfflineTts.class missing inside AAR classes.jar!")
-              print(f"OK: AAR verified (armeabi-v7a libsherpa-onnx-jni.so={len(so_bytes)} bytes, ELF32 EM_ARM, OfflineTts.class present).")
+              print(f"OK: AAR verified (armeabi-v7a libsherpa-onnx-jni.so={len(so_bytes)} bytes, ELF32 EM_ARM, espeak-ng/pt_dict present, OfflineTts.class present).")
           PY
 
       - name: 6. Prepare environment, keystore & choose working Gradle
@@ -240,10 +245,10 @@ jobs:
           test -f app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
           grep -q 'com.aistudio.iaii.mzqrvx' app/build.gradle.kts
           grep -q 'armeabi-v7a' app/build.gradle.kts
-          grep -q 'sherpa-onnx-static-link-onnxruntime-2.0.4.aar' app/build.gradle.kts
+          grep -q 'sherpa-onnx-static-link-onnxruntime-1.13.8.aar' app/build.gradle.kts
           grep -q 'vits-piper-pt_PT-tugao-medium' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
           grep -q 'IA GG' app/src/main/res/values/strings.xml
-          echo "OK: Project config, armeabi-v7a filters, sherpa-onnx 2.0.4 AAR & Tugao catalog verified."
+          echo "OK: Project config, armeabi-v7a filters, sherpa-onnx 1.13.8 AAR & Tugao catalog verified."
 
       - name: 8. Build Debug APK with multi-strategy resilience
         id: build_debug
@@ -434,8 +439,15 @@ jobs:
                       missing_deps = [d for d in needed if d not in SYSTEM_LIBS and d not in abi_libs]
                       if missing_deps:
                           sys.exit(f"ERROR: Missing DT_NEEDED dependencies for lib/{abi}/{lib_name}: {missing_deps}")
+                      if lib_name == "libsherpa-onnx-jni.so" and abi == "armeabi-v7a":
+                          for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+                              if marker not in raw:
+                                  sys.exit(f"ERROR: Missing espeak-ng marker {marker!r} inside APK lib/{abi}/{lib_name}!")
+                          if b"phoneme_codepoints is empty" in raw:
+                              sys.exit(f"ERROR: Regression — APK lib/{abi}/{lib_name} lacks built-in espeak-ng frontend!")
+                          print(f"  VERIFIED espeak-ng/phontab/pt_dict inside lib/{abi}/{lib_name}")
                       print(f"  VERIFIED lib/{abi}/{lib_name}: {len(raw)} bytes, ELF{ei_class*32} machine={e_machine}, DT_NEEDED={needed}")
-          print("STRICT NATIVE LIBRARY CHECK PASSED (note: real audio playback must be tested on the Itel A50 device).")
+          print("STRICT NATIVE LIBRARY & ESPEAK-NG CHECK PASSED (note: real audio playback must be tested on the Itel A50 device).")
           PY
           APK_BYTES=$(stat -c%s dist-apk/IA-GG-debug.apk)
           APK_SHA256=$(sha256sum dist-apk/IA-GG-debug.apk | awk '{print $1}')
@@ -610,11 +622,11 @@ jobs:
             echo ""
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
-            echo "| sherpa-onnx AAR | v${SHERPA_ONNX_VERSION} (SHA-256 verificado) |"
-            echo "| Debug APK + armeabi-v7a + ELF | $DEBUG_TXT |"
+            echo "| sherpa-onnx AAR | v${SHERPA_ONNX_VERSION} (espeak-ng + SHA-256 verificado) |"
+            echo "| Debug APK + armeabi-v7a + ELF + espeak-ng | $DEBUG_TXT |"
             echo "| SHA-256 Debug APK | \`${APK_SHA256:-n/a}\` |"
             echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
             echo "| Release APK Assinado | $REL_TXT |"
             echo ""
-            echo "> **Nota honesta:** A presenca e compatibilidade ELF das bibliotecas no APK foram verificadas no CI. A validacao real do audio neural Tugao tem de ser feita no Itel A50."
+            echo "> **Nota honesta:** A presenca, compatibilidade ELF32 e simbolos espeak-ng/pt_dict no APK foram verificados no CI. A validacao real do audio neural Tugao e ausencia de ANR tem de ser feita no Itel A50."
           } >> "$GITHUB_STEP_SUMMARY"
