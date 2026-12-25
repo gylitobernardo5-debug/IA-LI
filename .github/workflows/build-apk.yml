@@ -19,7 +19,7 @@ concurrency:
 env:
   JAVA_VERSION: "21"
   GRADLE_VERSION: "9.3.1"
-  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+  GRADLE_OPTS: "-Dorg.gradle.configuration-cache=false -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8"
 
 jobs:
   build:
@@ -197,7 +197,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build-logs
-          "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/unit-tests.log
+          "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon --stacktrace --no-configuration-cache --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2560m 2>&1 | tee build-logs/unit-tests.log
 
           python3 - <<'PY'
           import glob, sys, xml.etree.ElementTree as ET
@@ -222,7 +222,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build-logs dist-apk
-          "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g 2>&1 | tee build-logs/assemble-debug.log
+          if ! "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace --no-configuration-cache --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2560m 2>&1 | tee build-logs/assemble-debug.log; then
+            echo "::warning::First assembleDebug attempt failed; retrying with --refresh-dependencies and 1 worker..."
+            sleep 6
+            "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace --refresh-dependencies --no-build-cache --no-configuration-cache --max-workers=1 -Dorg.gradle.jvmargs=-Xmx2g 2>&1 | tee build-logs/assemble-debug-retry.log
+          fi
 
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
