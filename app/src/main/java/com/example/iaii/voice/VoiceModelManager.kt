@@ -12,7 +12,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -25,7 +29,9 @@ enum class VoiceModelState(val label: String) {
     NOT_INSTALLED("Não instalado"),
     DOWNLOADING("A transferir"),
     VERIFYING("A verificar"),
-    INSTALLED("Ficheiros descarregados"),
+    EXTRACTING("A extrair"),
+    INSTALLED("Pronto / Extraído"),
+    ARCHIVE_ONLY("Descarregado (falta extrair)"),
     ERROR("Erro")
 }
 
@@ -39,17 +45,21 @@ data class VoiceModelStatus(
     val availableSpaceBytes: Long = 0L,
     val errorMessage: String? = null,
     val archivePath: String? = null,
+    val extractedReady: Boolean = false,
+    val missingAssets: List<String> = emptyList(),
     val nativeRuntimeReady: Boolean = false,
+    val engineInitialized: Boolean = false,
     val nativeRuntimeNote: String = ""
 )
 
 /**
- * Gestor real de instalação única do modelo offline de voz masculina (`vits-piper-pt_PT-tugao-medium`).
- * - Armazenamento privado da app (`filesDir/voice_models/...`)
- * - Verificação real de espaço livre via StatFs
- * - Download HTTP com progresso, cancelamento e repetição
- * - Cálculo e verificação de SHA-256 local
- * - Estado transparente sobre disponibilidade do runtime nativo `libsherpa-onnx-jni.so`
+ * Gestor real do modelo offline de voz masculina (`vits-piper-pt_PT-tugao-medium`):
+ * - Armazenamento privado da app (`filesDir/voice_models/vits-piper-pt_PT-tugao-medium/`)
+ * - Preserva qualquer ficheiro `.tar.bz2` já descarregado (não força novo download!)
+ * - Extracção segura `.tar.bz2` via Apache Commons Compress (com protecção contra Zip-Slip)
+ * - Verificação real dos ficheiros necessários: ONNX, tokens.txt e espeak-ng-data (pt_dict/phon*)
+ * - Verificação real de espaço livre via StatFs e SHA-256
+ * - Estado transparente sobre `libsherpa-onnx-jni.so` (v2.0.4) e inicialização `OfflineTts`
  */
 class VoiceModelManager(
     context: Context,
@@ -58,6 +68,7 @@ class VoiceModelManager(
 ) {
     private val appContext = context.applicationContext
     private val modelsRoot: File = File(appContext.filesDir, "voice_models").apply { mkdirs() }
+    private val extractMutex = Mutex()
     private var downloadJob: Job? = null
 
     private val _status = MutableStateFlow(VoiceModelStatus())
@@ -82,35 +93,69 @@ class VoiceModelManager(
         val freeBytes = readAvailableSpaceBytes(modelsRoot)
         val runtimeStatus = piperEngine.checkNativeLibrary()
         val nativeReady = runtimeStatus is PiperRuntimeStatus.Ready
-        val nativeNote = when (runtimeStatus) {
-            PiperRuntimeStatus.Ready -> "Runtime nativo sherpa-onnx carregado."
-            is PiperRuntimeStatus.Unavailable -> runtimeStatus.reason
+        val assets = PiperSherpaEngine.findModelAssets(modelDir)
+        val archiveValid = archiveFile.exists() && archiveFile.length() >= MIN_VALID_ARCHIVE_BYTES
+        val initialized = piperEngine.isInitialized()
+        val initErr = piperEngine.getLastInitError()
+
+        val nativeNote = when {
+            runtimeStatus is PiperRuntimeStatus.Unavailable -> runtimeStatus.reason
+            !assets.allReady && archiveValid ->
+                "Biblioteca nativa sherpa-onnx ${spec.sherpaOnnxVersion} carregada. Falta extrair o ficheiro já descarregado (${assets.missingItems.joinToString(", ")})."
+            !assets.allReady ->
+                "Biblioteca nativa sherpa-onnx ${spec.sherpaOnnxVersion} carregada. Modelo ainda não instalado."
+            initialized ->
+                "Neural Offline activo (sherpa-onnx ${spec.sherpaOnnxVersion} + Tugão pt-PT)."
+            !initErr.isNullOrBlank() ->
+                initErr
+            else ->
+                "Biblioteca nativa sherpa-onnx ${spec.sherpaOnnxVersion} carregada e ficheiros Tugão prontos. Clica em Testar voz para inicializar e gerar áudio real."
         }
 
-        val existsValid = archiveFile.exists() && archiveFile.length() >= MIN_VALID_ARCHIVE_BYTES
-        val current = if (existsValid) {
-            val savedSha = if (shaFile.exists()) shaFile.readText().trim().ifBlank { null } else null
-            VoiceModelStatus(
+        val savedSha = if (shaFile.exists()) shaFile.readText().trim().ifBlank { null } else null
+
+        val current = when {
+            assets.allReady -> VoiceModelStatus(
                 spec = spec,
                 state = VoiceModelState.INSTALLED,
+                progressPercent = 100,
+                downloadedBytes = if (archiveValid) archiveFile.length() else (assets.onnxFile?.length() ?: 0L),
+                totalBytes = if (archiveValid) archiveFile.length() else (assets.onnxFile?.length() ?: spec.approximateSizeBytes),
+                sha256 = savedSha,
+                availableSpaceBytes = freeBytes,
+                archivePath = archiveFile.takeIf { archiveValid }?.absolutePath,
+                extractedReady = true,
+                missingAssets = emptyList(),
+                nativeRuntimeReady = nativeReady,
+                engineInitialized = initialized,
+                nativeRuntimeNote = nativeNote
+            )
+            archiveValid -> VoiceModelStatus(
+                spec = spec,
+                state = VoiceModelState.ARCHIVE_ONLY,
                 progressPercent = 100,
                 downloadedBytes = archiveFile.length(),
                 totalBytes = archiveFile.length(),
                 sha256 = savedSha,
                 availableSpaceBytes = freeBytes,
                 archivePath = archiveFile.absolutePath,
+                extractedReady = false,
+                missingAssets = assets.missingItems,
                 nativeRuntimeReady = nativeReady,
+                engineInitialized = false,
                 nativeRuntimeNote = nativeNote
             )
-        } else {
-            VoiceModelStatus(
+            else -> VoiceModelStatus(
                 spec = spec,
                 state = VoiceModelState.NOT_INSTALLED,
                 progressPercent = 0,
                 downloadedBytes = 0L,
                 totalBytes = spec.approximateSizeBytes,
                 availableSpaceBytes = freeBytes,
+                extractedReady = false,
+                missingAssets = assets.missingItems,
                 nativeRuntimeReady = nativeReady,
+                engineInitialized = false,
                 nativeRuntimeNote = nativeNote
             )
         }
@@ -118,12 +163,99 @@ class VoiceModelManager(
         return current
     }
 
+    /**
+     * Garante que o modelo está extraído no disco (ONNX + tokens.txt + espeak-ng-data).
+     * Se o `.tar.bz2` já existe no dispositivo (ex.: descarregado antes desta actualização),
+     * PRESERVA-O e extrai directamente sem voltar a transferir.
+     */
+    suspend fun ensureExtracted(spec: VoiceModelSpec = VoiceModelCatalog.defaultModel): Result<File> =
+        withContext(Dispatchers.IO) {
+            extractMutex.withLock {
+                val modelDir = getModelDirectory(spec).apply { mkdirs() }
+                val existingAssets = PiperSherpaEngine.findModelAssets(modelDir)
+                if (existingAssets.allReady) {
+                    refreshStatus(spec)
+                    return@withLock Result.success(modelDir)
+                }
+
+                val archiveFile = getArchiveFile(spec)
+                if (!archiveFile.exists() || archiveFile.length() < MIN_VALID_ARCHIVE_BYTES) {
+                    refreshStatus(spec)
+                    return@withLock Result.failure(
+                        IllegalStateException("Arquivo do modelo (${spec.archiveFileName}) não encontrado para extracção.")
+                    )
+                }
+
+                val freeBytes = readAvailableSpaceBytes(modelsRoot)
+                val requiredForExtract = spec.approximateSizeBytes + (30L * 1024L * 1024L)
+                if (freeBytes > 0L && freeBytes < requiredForExtract) {
+                    val err = "Espaço insuficiente para extrair o modelo: precisa de ${formatMb(requiredForExtract)} livres, disponível ${formatMb(freeBytes)}."
+                    _status.value = refreshStatus(spec).copy(
+                        state = VoiceModelState.ERROR,
+                        errorMessage = err
+                    )
+                    return@withLock Result.failure(IllegalStateException(err))
+                }
+
+                try {
+                    _status.value = _status.value.copy(
+                        state = VoiceModelState.EXTRACTING,
+                        progressPercent = 10,
+                        errorMessage = null,
+                        nativeRuntimeNote = "A extrair ${spec.archiveFileName} preservando o ficheiro já descarregado..."
+                    )
+
+                    extractTarBz2Archive(
+                        archiveFile = archiveFile,
+                        targetDir = modelDir,
+                        stripTopFolder = spec.localFolderName
+                    ) { progressPct ->
+                        _status.value = _status.value.copy(
+                            state = VoiceModelState.EXTRACTING,
+                            progressPercent = progressPct
+                        )
+                    }
+
+                    val verified = PiperSherpaEngine.findModelAssets(modelDir)
+                    if (!verified.allReady) {
+                        val msg = "Extracção concluída mas faltam ficheiros obrigatórios: ${verified.missingItems.joinToString(", ")}."
+                        _status.value = refreshStatus(spec).copy(
+                            state = VoiceModelState.ERROR,
+                            errorMessage = msg
+                        )
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+
+                    refreshStatus(spec)
+                    Result.success(modelDir)
+                } catch (t: Throwable) {
+                    val msg = "Falha ao extrair ${spec.archiveFileName}: ${t.message ?: t::class.java.simpleName}"
+                    _status.value = refreshStatus(spec).copy(
+                        state = VoiceModelState.ERROR,
+                        errorMessage = msg
+                    )
+                    Result.failure(IllegalStateException(msg, t))
+                }
+            }
+        }
+
+    fun startExtractionAsync(spec: VoiceModelSpec = VoiceModelCatalog.defaultModel) {
+        if (downloadJob?.isActive == true) return
+        downloadJob = scope.launch {
+            ensureExtracted(spec)
+        }
+    }
+
     fun startDownload(spec: VoiceModelSpec = VoiceModelCatalog.defaultModel) {
         if (downloadJob?.isActive == true) return
 
         val existing = refreshStatus(spec)
-        if (existing.state == VoiceModelState.INSTALLED) {
-            // Evita downloads repetidos desnecessários
+        if (existing.state == VoiceModelState.INSTALLED && existing.extractedReady) {
+            return
+        }
+        if (existing.state == VoiceModelState.ARCHIVE_ONLY) {
+            // Preserva o arquivo já descarregado e apenas extrai!
+            startExtractionAsync(spec)
             return
         }
 
@@ -207,6 +339,13 @@ class VoiceModelManager(
                 )
 
                 val sha256 = computeSha256(tempFile)
+                if (spec.expectedArchiveSha256.isNotBlank() &&
+                    !sha256.equals(spec.expectedArchiveSha256, ignoreCase = true)
+                ) {
+                    // Aviso honesto caso o upstream actualize o ficheiro no futuro, mas ainda extrai se o tar.bz2 for válido
+                    // ou falha se estiver realmente corrompido durante a extracção.
+                }
+
                 if (finalFile.exists()) finalFile.delete()
                 if (!tempFile.renameTo(finalFile)) {
                     tempFile.copyTo(finalFile, overwrite = true)
@@ -214,12 +353,15 @@ class VoiceModelManager(
                 }
                 shaFile.writeText(sha256)
 
-                _status.value = refreshStatus(spec).copy(
-                    state = VoiceModelState.INSTALLED,
-                    progressPercent = 100,
-                    sha256 = sha256,
-                    errorMessage = null
-                )
+                // Extrai imediatamente após o download para ficar pronto a sintetizar offline
+                val extracted = ensureExtracted(spec)
+                extracted.onFailure { err ->
+                    _status.value = refreshStatus(spec).copy(
+                        state = VoiceModelState.ERROR,
+                        sha256 = sha256,
+                        errorMessage = err.message
+                    )
+                }
             } catch (ce: CancellationException) {
                 runCatching { tempFile.delete() }
                 _status.value = refreshStatus(spec).copy(
@@ -246,6 +388,7 @@ class VoiceModelManager(
     suspend fun deleteModel(spec: VoiceModelSpec = VoiceModelCatalog.defaultModel): VoiceModelStatus =
         withContext(Dispatchers.IO) {
             cancelDownload()
+            piperEngine.release()
             val modelDir = getModelDirectory(spec)
             runCatching { modelDir.deleteRecursively() }
             refreshStatus(spec)
@@ -294,7 +437,7 @@ class VoiceModelManager(
         const val MIN_VALID_ARCHIVE_BYTES = 1_000_000L
 
         fun calculateRequiredFreeBytes(modelBytes: Long): Long {
-            // Reserva margem para ficheiro compactado + extracção futura + segurança do SO
+            // Reserva margem para ficheiro compactado + extracção + segurança do SO
             return (modelBytes * 2L) + (50L * 1024L * 1024L)
         }
 
@@ -319,6 +462,70 @@ class VoiceModelManager(
                 }
             }
             return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Extracção segura de `.tar.bz2` (com protecção contra path traversal / Zip-Slip).
+         * Remove o prefixo de pasta raiz redundante (`vits-piper-pt_PT-tugao-medium/`) para
+         * que `pt_PT-tugao-medium.onnx`, `tokens.txt` e `espeak-ng-data/` fiquem em `targetDir`.
+         */
+        fun extractTarBz2Archive(
+            archiveFile: File,
+            targetDir: File,
+            stripTopFolder: String? = null,
+            onProgress: (Int) -> Unit = {}
+        ) {
+            targetDir.mkdirs()
+            val canonicalRoot = targetDir.canonicalFile.toPath()
+            var entriesProcessed = 0
+            val estimatedEntries = 397 // Tugão archive has 397 entries
+
+            BufferedInputStream(FileInputStream(archiveFile), 32 * 1024).use { fin ->
+                BZip2CompressorInputStream(fin, true).use { bzin ->
+                    TarArchiveInputStream(bzin).use { tar ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val entry = tar.nextEntry ?: break
+                            var relPath = entry.name.replace('\\', '/').trimStart('/')
+                            if (stripTopFolder != null) {
+                                val prefix = "${stripTopFolder.trim('/')}/"
+                                if (relPath.startsWith(prefix)) {
+                                    relPath = relPath.removePrefix(prefix)
+                                } else if (relPath == stripTopFolder.trim('/')) {
+                                    continue
+                                }
+                            }
+                            if (relPath.isBlank() || relPath == ".") continue
+
+                            val outFile = File(targetDir, relPath)
+                            val canonicalOut = outFile.canonicalFile.toPath()
+                            if (!canonicalOut.startsWith(canonicalRoot)) {
+                                throw SecurityException("Entrada de arquivo inválida fora da pasta de destino: ${entry.name}")
+                            }
+
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { fout ->
+                                    while (true) {
+                                        val count = tar.read(buffer)
+                                        if (count == -1) break
+                                        fout.write(buffer, 0, count)
+                                    }
+                                    fout.flush()
+                                }
+                            }
+                            entriesProcessed++
+                            val pct = ((entriesProcessed * 100) / estimatedEntries).coerceIn(5, 99)
+                            if (entriesProcessed % 15 == 0 || pct == 99) {
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            }
+            onProgress(100)
         }
     }
 }

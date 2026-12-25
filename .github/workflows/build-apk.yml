@@ -221,7 +221,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build-logs dist-apk
+          mkdir -p build-logs dist-apk app/libs
+          AAR_PATH="app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+          EXPECTED_SHA="0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+          if [ ! -s "$AAR_PATH" ] || [ "$(sha256sum "$AAR_PATH" | awk '{print $1}')" != "$EXPECTED_SHA" ]; then
+            curl -fSL --retry 4 --retry-delay 5 -o "${AAR_PATH}.tmp" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+            mv "${AAR_PATH}.tmp" "$AAR_PATH"
+            test "$(sha256sum "$AAR_PATH" | awk '{print $1}')" = "$EXPECTED_SHA"
+          fi
           if ! "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace --no-configuration-cache --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2560m 2>&1 | tee build-logs/assemble-debug.log; then
             echo "::warning::First assembleDebug attempt failed; retrying with --refresh-dependencies and 1 worker..."
             sleep 6
@@ -263,9 +270,11 @@ jobs:
                   print(f"Native ABIs found: {abis}")
                   if "armeabi-v7a" not in abis:
                       sys.exit(f"APK contains native libs {abis} but is missing armeabi-v7a!")
-                  print("armeabi-v7a native library compatibility VERIFIED.")
+                  if "lib/armeabi-v7a/libsherpa-onnx-jni.so" not in names:
+                      sys.exit("MANDATORY lib/armeabi-v7a/libsherpa-onnx-jni.so missing from APK!")
+                  print("armeabi-v7a libsherpa-onnx-jni.so VERIFIED.")
               else:
-                  print("Pure DEX/universal APK (no native .so libraries) — compatible with armeabi-v7a.")
+                  sys.exit("No native .so libraries found inside APK — libsherpa-onnx-jni.so is missing!")
           print(f"APK integrity verified: {apk} ({size} bytes)")
           PY
           echo "debug_verified=true" >> "$GITHUB_OUTPUT"

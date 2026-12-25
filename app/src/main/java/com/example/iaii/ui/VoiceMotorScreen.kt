@@ -273,15 +273,23 @@ fun VoiceMotorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (modelStatus.state == VoiceModelState.DOWNLOADING || modelStatus.state == VoiceModelState.VERIFYING) {
+                    if (modelStatus.state == VoiceModelState.DOWNLOADING ||
+                        modelStatus.state == VoiceModelState.VERIFYING ||
+                        modelStatus.state == VoiceModelState.EXTRACTING
+                    ) {
                         LinearProgressIndicator(
                             progress = { modelStatus.progressPercent / 100f },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
                         )
+                        val progressLabel = if (modelStatus.state == VoiceModelState.EXTRACTING) {
+                            "${modelStatus.progressPercent}% (A extrair ficheiros do modelo…)"
+                        } else {
+                            "${modelStatus.progressPercent}% (${VoiceModelManager.formatMb(modelStatus.downloadedBytes)} / ${VoiceModelManager.formatMb(modelStatus.totalBytes)})"
+                        }
                         Text(
-                            text = "${modelStatus.progressPercent}% (${VoiceModelManager.formatMb(modelStatus.downloadedBytes)} / ${VoiceModelManager.formatMb(modelStatus.totalBytes)})",
+                            text = progressLabel,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -289,6 +297,19 @@ fun VoiceMotorDialog(
                     if (!modelStatus.sha256.isNullOrBlank()) {
                         Text(
                             text = "SHA-256: ${modelStatus.sha256.take(24)}…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (modelStatus.extractedReady) {
+                        Text(
+                            text = "Ficheiros verificados: ONNX, tokens.txt e espeak-ng-data (pt).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else if (modelStatus.missingAssets.isNotEmpty() && modelStatus.state == VoiceModelState.ARCHIVE_ONLY) {
+                        Text(
+                            text = "Arquivo preservado. Falta extrair: ${modelStatus.missingAssets.joinToString(", ")}.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -310,7 +331,7 @@ fun VoiceMotorDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         when (modelStatus.state) {
-                            VoiceModelState.DOWNLOADING, VoiceModelState.VERIFYING -> {
+                            VoiceModelState.DOWNLOADING, VoiceModelState.VERIFYING, VoiceModelState.EXTRACTING -> {
                                 OutlinedButton(
                                     onClick = onCancelDownload,
                                     modifier = Modifier
@@ -321,7 +342,30 @@ fun VoiceMotorDialog(
                                 ) {
                                     Icon(Icons.Filled.Stop, contentDescription = null)
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Cancelar transferência")
+                                    Text(if (modelStatus.state == VoiceModelState.EXTRACTING) "Cancelar" else "Cancelar transferência")
+                                }
+                            }
+                            VoiceModelState.ARCHIVE_ONLY -> {
+                                Button(
+                                    onClick = onStartDownload,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("voice_model_extract_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Extrair modelo existente")
+                                }
+                                OutlinedButton(
+                                    onClick = onDeleteModel,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("voice_model_delete_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "Apagar modelo")
                                 }
                             }
                             VoiceModelState.INSTALLED -> {
@@ -383,7 +427,7 @@ fun VoiceMotorDialog(
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        text = "Nota honesta: o modelo Piper Tugão medium não suporta tags de respiração. Quando a biblioteca nativa libsherpa-onnx-jni.so não estiver presente neste APK, a IA GG usa a voz masculina nativa calibrada do Android sem falhar silenciosamente.",
+                        text = "Nota honesta: o modelo Piper Tugão medium (pt-PT masculino) não suporta tags de respiração. A geração de áudio usa sherpa-onnx 2.0.4 (libsherpa-onnx-jni.so) offline; só mostra \"Neural Offline activo\" após inicialização e síntese bem-sucedidas. Em caso de falha no dispositivo, o erro exacto é exibido e a IA GG usa o Android TTS Masculino como alternativa.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

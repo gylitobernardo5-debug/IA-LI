@@ -233,40 +233,13 @@ class SpeechOutputManager(
             return
         }
 
-        // 3) Modo neural offline (Tugão / sherpa-onnx) — só usa se o runtime nativo real estiver presente
+        // 3) Modo neural offline (Tugão / sherpa-onnx v2.0.4) — extrai se necessário e gera áudio NOVO fora da UI thread
         if (preferredMode == "neural_offline") {
             val engine = piperEngine
-            val modelDir = voiceModelManager?.getModelDirectory()
-            if (engine != null && modelDir != null) {
-                val onnx = PiperSherpaEngine.findOnnxFile(modelDir)
-                when (val readiness = engine.checkReadiness(onnx)) {
-                    PiperRuntimeStatus.Ready -> {
-                        val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
-                        val synth = engine.synthesizeToWavOrFail(
-                            text = clean,
-                            modelDir = modelDir,
-                            speechRate = settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE,
-                            outputFile = outFile
-                        )
-                        synth.onSuccess { wav ->
-                            _fallbackNotice.value = null
-                            _activeEngineLabel.value = "Tugão Neural Offline (sherpa-onnx)"
-                            playAudioAsync(wav, clean)
-                            return
-                        }.onFailure { err ->
-                            _fallbackNotice.value = err.message
-                            _activeEngineLabel.value = "Android TTS Masculino (fallback)"
-                            speakNativeInternal(clean)
-                            return
-                        }
-                    }
-                    is PiperRuntimeStatus.Unavailable -> {
-                        _fallbackNotice.value = readiness.reason
-                        _activeEngineLabel.value = "Android TTS Masculino (fallback)"
-                        speakNativeInternal(clean)
-                        return
-                    }
-                }
+            val manager = voiceModelManager
+            if (engine != null && manager != null) {
+                speakViaNeuralOffline(clean, engine, manager, settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE)
+                return
             }
         }
 
@@ -296,6 +269,62 @@ class SpeechOutputManager(
             )
         }
         tts?.let { applySelectedNativeVoiceAndTuning(it) }
+    }
+
+    private fun speakViaNeuralOffline(
+        clean: String,
+        engine: PiperSherpaEngine,
+        manager: VoiceModelManager,
+        speechRate: Float
+    ) {
+        speakJob?.cancel()
+        stopAudioOnly()
+        speakJob = scope.launch {
+            _activeEngineLabel.value = "A preparar Tugão Neural (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})…"
+            notifySpeaking(true, clean)
+
+            val result: Result<File> = withContext(Dispatchers.IO) {
+                val modelDir = manager.getModelDirectory()
+                val nativeStatus = engine.checkNativeLibrary()
+                if (nativeStatus is PiperRuntimeStatus.Unavailable) {
+                    return@withContext Result.failure(IllegalStateException(nativeStatus.reason))
+                }
+
+                // Se o arquivo .tar.bz2 já foi descarregado, preserva-o e extrai automaticamente
+                val assets = PiperSherpaEngine.findModelAssets(modelDir)
+                if (!assets.allReady) {
+                    val extracted = manager.ensureExtracted()
+                    if (extracted.isFailure) {
+                        return@withContext Result.failure(
+                            extracted.exceptionOrNull()
+                                ?: IllegalStateException("Modelo Tugão ainda não está instalado nem extraído.")
+                        )
+                    }
+                }
+
+                val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
+                engine.synthesizeToWavOrFail(
+                    text = clean,
+                    modelDir = modelDir,
+                    speechRate = speechRate,
+                    outputFile = outFile
+                )
+            }
+
+            result.onSuccess { wav ->
+                _fallbackNotice.value = null
+                _activeEngineLabel.value = "Neural Offline activo (Tugão • sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})"
+                manager.refreshStatus()
+                playAudioAsync(wav, clean)
+            }.onFailure { err ->
+                val exactError = err.message ?: "Erro desconhecido no motor neural offline."
+                _fallbackNotice.value = "$exactError A usar Android TTS Masculino como alternativa."
+                _activeEngineLabel.value = "Android TTS Masculino (alternativa)"
+                manager.refreshStatus()
+                onSpeechError?.invoke("Motor neural indisponível: $exactError")
+                speakNativeInternal(clean)
+            }
+        }
     }
 
     private fun speakViaExternalApi(
@@ -533,13 +562,17 @@ class SpeechOutputManager(
             tts?.shutdown()
         } catch (_: Exception) {
         }
+        try {
+            piperEngine?.release()
+        } catch (_: Exception) {
+        }
         tts = null
         ready = false
     }
 
     companion object {
         const val DEFAULT_TEST_PHRASE =
-            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer e vamos tratar disso."
+            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer."
         const val DEFAULT_SPEECH_RATE = 0.96f
         const val DEFAULT_PITCH = 0.86f
 

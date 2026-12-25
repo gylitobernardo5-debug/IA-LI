@@ -282,4 +282,73 @@ class IaGgFullUpgradeTest {
         composeRule.onNodeWithTag("voice_motor_restore_button").performScrollTo().performClick()
         assertTrue(restored)
     }
+
+    @Test
+    fun sherpaOnnxCatalogAndModelAssetVerificationWorkAccurately() {
+        assertEquals(
+            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer.",
+            SpeechOutputManager.DEFAULT_TEST_PHRASE
+        )
+        assertEquals("2.0.4", VoiceModelCatalog.SHERPA_ONNX_VERSION)
+        assertEquals(64, VoiceModelCatalog.SHERPA_ONNX_AAR_SHA256.length)
+        assertEquals(64, VoiceModelCatalog.TUGAO_ARCHIVE_SHA256.length)
+
+        val tempDir = java.nio.file.Files.createTempDirectory("iagg_assets_test_").toFile()
+        try {
+            val missing = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
+            assertFalse(missing.allReady)
+            assertTrue(missing.missingItems.isNotEmpty())
+
+            // Simula ficheiros extraídos completos com tamanho > 1 MB para .onnx
+            File(tempDir, "pt_PT-tugao-medium.onnx").writeBytes(ByteArray(1_100_000))
+            File(tempDir, "tokens.txt").writeText("_ 0\na 1\n")
+            File(tempDir, "pt_PT-tugao-medium.onnx.json").writeText("{}")
+            val espeak = File(tempDir, "espeak-ng-data").apply { mkdirs() }
+            File(espeak, "phontab").writeBytes(byteArrayOf(1))
+            File(espeak, "phondata").writeBytes(byteArrayOf(1))
+            File(espeak, "phonindex").writeBytes(byteArrayOf(1))
+            File(espeak, "pt_dict").writeBytes(byteArrayOf(1))
+
+            val ready = com.example.iaii.voice.PiperSherpaEngine.findModelAssets(tempDir)
+            assertTrue(ready.allReady)
+            assertTrue(ready.hasPortugueseDict)
+            assertTrue(ready.missingItems.isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun voiceMotorDialogShowsExtractButtonWhenArchivePreserved() {
+        var extractClicked = false
+        composeRule.setContent {
+            IaIiTheme {
+                VoiceMotorDialog(
+                    settings = UserSettings(),
+                    activeEngineLabel = "Android TTS Masculino (alternativa)",
+                    fallbackNotice = "Falta extrair o arquivo existente.",
+                    isSpeaking = false,
+                    nativeVoices = emptyList(),
+                    modelStatus = VoiceModelStatus(
+                        state = com.example.iaii.voice.VoiceModelState.ARCHIVE_ONLY,
+                        extractedReady = false,
+                        missingAssets = listOf("pt_PT-tugao-medium.onnx", "tokens.txt", "espeak-ng-data")
+                    ),
+                    onDismiss = {},
+                    onSelectMode = {},
+                    onSelectNativeVoice = {},
+                    onSpeechRateChange = {},
+                    onPitchChange = {},
+                    onTestPhrase = {},
+                    onStopPlayback = {},
+                    onRestoreDefaults = {},
+                    onStartDownload = { extractClicked = true },
+                    onCancelDownload = {},
+                    onDeleteModel = {}
+                )
+            }
+        }
+        composeRule.onNodeWithTag("voice_model_extract_button").performScrollTo().assertIsDisplayed().performClick()
+        assertTrue(extractClicked)
+    }
 }

@@ -6,8 +6,8 @@ package com.example.iaii.voice
  * Fontes verificadas:
  *  - https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_PT-tugao-medium.tar.bz2
  *  - https://huggingface.co/csukuangfj/vits-piper-pt_PT-tugao-medium
+ *  - Runtime oficial: k2-fsa/sherpa-onnx v2.0.4 (sherpa-onnx-static-link-onnxruntime-2.0.4.aar, Apache 2.0)
  *  - Dataset original (OHF-Voice/voice-datasets): CC0
- *  - Motor sherpa-onnx: Apache 2.0
  */
 data class VoiceModelSpec(
     val id: String,
@@ -18,37 +18,52 @@ data class VoiceModelSpec(
     val quality: String,
     val sampleRateHz: Int,
     val approximateSizeBytes: Long,
+    val expectedArchiveSha256: String,
     val downloadUrl: String,
     val archiveFileName: String,
     val localFolderName: String,
     val onnxFileName: String,
+    val tokensFileName: String,
+    val configJsonFileName: String,
+    val espeakDataDirName: String,
     val license: String,
     val sourcePage: String,
     val supportsBreathTags: Boolean,
+    val sherpaOnnxVersion: String,
     val notes: String
 )
 
 object VoiceModelCatalog {
     const val TUGAO_MODEL_ID = "vits-piper-pt_PT-tugao-medium"
+    const val SHERPA_ONNX_VERSION = "2.0.4"
+    const val SHERPA_ONNX_AAR_FILE = "sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+    const val SHERPA_ONNX_AAR_SHA256 = "0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+    const val TUGAO_ARCHIVE_SHA256 = "6b4f0a7bfc957bef26d6ac0703a8fa1ba659c8ab2df8b294f20206551859070c"
+    const val TUGAO_ARCHIVE_EXACT_BYTES = 67_195_014L
 
     val defaultModel = VoiceModelSpec(
         id = TUGAO_MODEL_ID,
         displayName = "Tugão (pt-PT Masculino Neural)",
         languageTag = "pt-PT",
         gender = "Masculino",
-        architecture = "VITS / Piper (sherpa-onnx)",
+        architecture = "VITS / Piper (sherpa-onnx $SHERPA_ONNX_VERSION)",
         quality = "Medium (22.05 kHz)",
         sampleRateHz = 22050,
-        approximateSizeBytes = 66_400_000L, // ~63.3 MB ONNX + tokens/espeak-ng-data
+        approximateSizeBytes = TUGAO_ARCHIVE_EXACT_BYTES,
+        expectedArchiveSha256 = TUGAO_ARCHIVE_SHA256,
         downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_PT-tugao-medium.tar.bz2",
         archiveFileName = "vits-piper-pt_PT-tugao-medium.tar.bz2",
         // Evita acentos (ã) no caminho local para evitar falhas de carregamento no Linux/Android
         localFolderName = "vits-piper-pt_PT-tugao-medium",
         onnxFileName = "pt_PT-tugao-medium.onnx",
+        tokensFileName = "tokens.txt",
+        configJsonFileName = "pt_PT-tugao-medium.onnx.json",
+        espeakDataDirName = "espeak-ng-data",
         license = "Dataset CC0 • Runtime sherpa-onnx Apache 2.0",
         sourcePage = "https://huggingface.co/csukuangfj/vits-piper-pt_PT-tugao-medium",
         supportsBreathTags = false,
-        notes = "Voz masculina natural em português europeu (compatível com pt-MZ/pt-PT). Não suporta tags de respiração. A síntese offline requer a biblioteca nativa libsherpa-onnx-jni.so compatível com o ABI do aparelho (ex.: armeabi-v7a)."
+        sherpaOnnxVersion = SHERPA_ONNX_VERSION,
+        notes = "Voz masculina natural em português europeu (compatível com pt-MZ/pt-PT). Não suporta tags de respiração. Requer libsherpa-onnx-jni.so ($SHERPA_ONNX_VERSION, ONNX Runtime ligado estaticamente) + modelo extraído (ONNX, tokens.txt e espeak-ng-data)."
     )
 
     val allModels: List<VoiceModelSpec> = listOf(defaultModel)
