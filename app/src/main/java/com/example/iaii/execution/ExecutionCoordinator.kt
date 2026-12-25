@@ -7,7 +7,10 @@ import com.example.iaii.ai.AiRepository
 import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
+import com.example.iaii.media.LocalSearchResult
+import com.example.iaii.media.MusicControlManager
 import com.example.iaii.navigation.ChoiceResolution
+import com.example.iaii.navigation.ConversationContext
 import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.NavigationDecision
 import com.example.iaii.navigation.ResolvedIntent
@@ -65,15 +68,21 @@ class ExecutionCoordinator(
     private val onCommandLifecycleStarted: (() -> Unit)? = null,
     private val onCommandLifecycleFinished: (() -> Unit)? = null,
     private val onStopListeningRequested: (() -> Unit)? = null,
-    private val visionFallbackReader: (suspend () -> String?)? = null
+    private val visionFallbackReader: (suspend () -> String?)? = null,
+    private val failureMemoryManager: FailureMemoryManager? = null,
+    private val musicControlManager: MusicControlManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val smartWorkflows = SmartWorkflows(appDiscoveryManager)
+    private val smartWorkflows = SmartWorkflows(
+        appDiscoveryManager = appDiscoveryManager,
+        failureMemoryManager = failureMemoryManager
+    )
     val taskStateMachine = TaskStateMachine()
     @Volatile
     private var isTaskPaused: Boolean = false
     private var executionJob: Job? = null
     private val conversationHistory = ArrayDeque<ChatTurn>()
+    private var conversationContext = ConversationContext()
     private var remainingActions: ArrayDeque<PlannedAction> = ArrayDeque()
     private var currentCommandText: String = ""
     private var currentEngineUsed: String = ""
@@ -92,7 +101,7 @@ class ExecutionCoordinator(
         if (clean.isEmpty()) return
 
         // Intercepção prioritária: paragem imediata, interromper fala ou desligar microfone contínuo.
-        val intent = IntentUnderstanding.understand(clean)
+        val intent = IntentUnderstanding.understand(clean, conversationContext)
         when (intent) {
             ResolvedIntent.EmergencyStop -> {
                 emergencyStop("Comando de paragem recebido: execução interrompida.")
@@ -487,7 +496,19 @@ class ExecutionCoordinator(
             try {
                 // 1) COMPREENSÃO NATURAL DIRETA: conversa normal, escolhas, ambiguidades e workflows multi-passo.
                 commandQueue.setState(AssistantState.UNDERSTANDING)
-                val directIntent = IntentUnderstanding.understand(next.text)
+                val directIntent = IntentUnderstanding.understand(next.text, conversationContext)
+                if (directIntent !is ResolvedIntent.RepeatLastAction) {
+                    conversationContext = conversationContext.withCommand(next.text)
+                }
+                when (directIntent) {
+                    is ResolvedIntent.OpenApp -> conversationContext = conversationContext.withApp(directIntent.appName, null)
+                    is ResolvedIntent.PlayStoreInstall -> conversationContext = conversationContext.withApp("Play Store", SmartWorkflows.PLAY_STORE_PACKAGE).withSearch(directIntent.appName)
+                    is ResolvedIntent.SearchInApp -> conversationContext = conversationContext.withApp(directIntent.appName, null).withSearch(directIntent.query)
+                    is ResolvedIntent.PlayMusicSmart -> if (directIntent.query.isNotBlank()) {
+                        conversationContext = conversationContext.withMusic(directIntent.query, artist = directIntent.artistHint)
+                    }
+                    else -> Unit
+                }
                 if (directIntent !is ResolvedIntent.ContinuousVideo) {
                     onCommandLifecycleStarted?.invoke()
                 }
@@ -878,6 +899,12 @@ class ExecutionCoordinator(
                     openFirstResult = openFirst,
                     preferShort = preferShort,
                     onStatus = { updateStatus(it) },
+                    onNarrate = { line ->
+                        _uiState.value = _uiState.value.copy(lastReply = line, statusMessage = line)
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(line)
+                        }
+                    },
                     visionFallback = activeVisionFallback
                 )
                 _uiState.value = _uiState.value.copy(lastReply = outcome.message)
@@ -983,6 +1010,134 @@ class ExecutionCoordinator(
             ActionType.STOP_LOOP -> {
                 _uiState.value = _uiState.value.copy(isContinuousLoopActive = false)
                 "Loop interrompido."
+            }
+            ActionType.PLAY_MUSIC_LOCAL -> {
+                val query = action.text.trim()
+                val sourcePref = action.target.ifBlank { preferencesRepository.settings.value.preferredMusicSource }
+                val musicMgr = musicControlManager
+                val tryLocal = (sourcePref == "local" || sourcePref == "auto") && musicMgr != null
+                if (tryLocal) {
+                    if (!musicMgr.hasAudioReadPermission()) {
+                        if (sourcePref == "local") {
+                            "Preciso da permissão de Áudio para procurar músicas nos teus ficheiros."
+                        } else {
+                            // Fallback transparente para YouTube quando permissão local não foi concedida
+                            val fallbackQuery = query.ifBlank { "música" }
+                            val outcome = smartWorkflows.runSearchInApp(
+                                appTarget = "YouTube",
+                                query = fallbackQuery,
+                                openFirstResult = true,
+                                onStatus = { updateStatus(it) },
+                                onNarrate = { line ->
+                                    if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(line)
+                                }
+                            )
+                            _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                            outcome.message
+                        }
+                    } else {
+                        when (val localRes = withContext(Dispatchers.IO) { musicMgr.searchLocalAudio(query) }) {
+                            is LocalSearchResult.Tracks -> {
+                                if (localRes.items.isNotEmpty()) {
+                                    val msg = musicMgr.playLocalTracks(localRes.items, 0)
+                                    if (query.isNotBlank()) conversationContext = conversationContext.withMusic(query)
+                                    _uiState.value = _uiState.value.copy(lastReply = msg)
+                                    if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(msg)
+                                    msg
+                                } else if (sourcePref == "local") {
+                                    val msg = if (query.isBlank()) {
+                                        "Não encontrei músicas guardadas nos teus ficheiros."
+                                    } else {
+                                        "Não encontrei \"$query\" nos teus ficheiros de música."
+                                    }
+                                    _uiState.value = _uiState.value.copy(lastReply = msg)
+                                    if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(msg)
+                                    msg
+                                } else {
+                                    val fallbackQuery = query.ifBlank { "música" }
+                                    val outcome = smartWorkflows.runSearchInApp(
+                                        appTarget = "YouTube",
+                                        query = fallbackQuery,
+                                        openFirstResult = true,
+                                        onStatus = { updateStatus(it) },
+                                        onNarrate = { line ->
+                                            if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(line)
+                                        }
+                                    )
+                                    _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                                    outcome.message
+                                }
+                            }
+                            is LocalSearchResult.PermissionRequired -> {
+                                _uiState.value = _uiState.value.copy(lastReply = localRes.message)
+                                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(localRes.message)
+                                localRes.message
+                            }
+                            is LocalSearchResult.Error -> {
+                                _uiState.value = _uiState.value.copy(lastReply = localRes.message)
+                                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(localRes.message)
+                                localRes.message
+                            }
+                        }
+                    }
+                } else {
+                    val fallbackQuery = query.ifBlank { "música" }
+                    val outcome = smartWorkflows.runSearchInApp(
+                        appTarget = "YouTube",
+                        query = fallbackQuery,
+                        openFirstResult = true,
+                        onStatus = { updateStatus(it) },
+                        onNarrate = { line ->
+                            if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(line)
+                        }
+                    )
+                    _uiState.value = _uiState.value.copy(lastReply = outcome.message)
+                    outcome.message
+                }
+            }
+            ActionType.MEDIA_CONTROL -> {
+                val mgr = musicControlManager
+                val res = when (action.target.lowercase()) {
+                    "pause" -> mgr?.pauseMedia() ?: "Controlo de música indisponível."
+                    "resume" -> mgr?.resumeMedia() ?: "Controlo de música indisponível."
+                    "next" -> mgr?.nextTrack() ?: "Controlo de música indisponível."
+                    "previous" -> mgr?.previousTrack() ?: "Controlo de música indisponível."
+                    "stop" -> mgr?.stopMedia() ?: "Controlo de música indisponível."
+                    else -> "Comando de música não reconhecido."
+                }
+                _uiState.value = _uiState.value.copy(lastReply = res)
+                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(res)
+                res
+            }
+            ActionType.VOLUME_CONTROL -> {
+                val mgr = musicControlManager
+                val increase = action.target.equals("up", ignoreCase = true)
+                val res = mgr?.adjustVolume(increase) ?: "Controlo de volume indisponível."
+                _uiState.value = _uiState.value.copy(lastReply = res)
+                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(res)
+                res
+            }
+            ActionType.REPEAT_LAST_ACTION -> {
+                val prev = conversationContext.lastCommandText
+                if (prev.isNullOrBlank()) {
+                    "Ainda não há nenhum pedido anterior para repetir."
+                } else {
+                    submitCommand(prev)
+                    "A repetir: \"$prev\"."
+                }
+            }
+            ActionType.GO_BACK_CONTEXT -> {
+                val backOk = service?.performBack() == true
+                if (backOk) {
+                    "Voltei ao ecrã anterior."
+                } else {
+                    val prevPkg = conversationContext.previousAppPackage
+                    if (!prevPkg.isNullOrBlank() && appDiscoveryManager.launchApp(prevPkg)) {
+                        "Voltei à aplicação anterior."
+                    } else {
+                        "Serviço de Acessibilidade necessário para voltar atrás."
+                    }
+                }
             }
         }
     }

@@ -32,6 +32,15 @@ sealed interface ResolvedIntent {
     data object FacebookLikeVisible : ResolvedIntent
     data class ContinuousVideo(val mode: String, val intervalMs: Long) : ResolvedIntent
     data class SettingsUninstallApp(val appName: String) : ResolvedIntent
+    data class PlayMusicSmart(
+        val query: String,
+        val source: String = "auto", // "auto", "local", "youtube"
+        val artistHint: String = ""
+    ) : ResolvedIntent
+    data class MediaControl(val command: String) : ResolvedIntent // pause, resume, next, previous, stop
+    data class VolumeControl(val direction: String) : ResolvedIntent // up, down, mute
+    data object RepeatLastAction : ResolvedIntent
+    data object GoBackContext : ResolvedIntent
     data object DelegateToAi : ResolvedIntent
 }
 
@@ -165,7 +174,7 @@ object IntentUnderstanding {
         return norm.replace(Regex("\\s+"), " ").trim()
     }
 
-    fun understand(rawCommand: String): ResolvedIntent {
+    fun understand(rawCommand: String, context: ConversationContext = ConversationContext()): ResolvedIntent {
         val trimmed = rawCommand.trim()
         if (trimmed.isEmpty()) return ResolvedIntent.DelegateToAi
 
@@ -199,7 +208,23 @@ object IntentUnderstanding {
             return ResolvedIntent.StopListening
         }
 
-        // 4. Pausa e retoma de tarefa em execução
+        // 4. Controlo de música e volume (prioritário antes de pausa/retoma genérica quando diz "música")
+        detectVolumeCommand(norm)?.let { dir ->
+            return ResolvedIntent.VolumeControl(dir)
+        }
+        detectMediaControlCommand(norm)?.let { mediaCmd ->
+            return ResolvedIntent.MediaControl(mediaCmd)
+        }
+
+        // 4b. Contexto rápido: "faz outra vez" / "volta"
+        if (norm in setOf("faz outra vez", "fazer outra vez", "repete", "repetir", "faz de novo", "tenta outra vez", "tenta de novo")) {
+            return ResolvedIntent.RepeatLastAction
+        }
+        if (norm in setOf("volta", "voltar", "volta atras", "voltar atras", "recua", "recuar")) {
+            return ResolvedIntent.GoBackContext
+        }
+
+        // 4c. Pausa e retoma de tarefa em execução
         if (pauseTriggers.any { norm == it || norm.startsWith(it) }) {
             return ResolvedIntent.PauseTask
         }
@@ -219,10 +244,36 @@ object IntentUnderstanding {
             }
         }
 
+        // 5c. Ficheiros/música local com contexto ("vai aos meus ficheiros procurar essa música")
+        extractLocalMusicIntent(body, norm, context)?.let { musicIntent ->
+            return musicIntent
+        }
+
+        // 5d. Referência contextual para instalar/baixar app ("baixa/instala essa aplicação")
+        if ((norm.contains("essa aplicacao") || norm.contains("esse app") || norm.contains("essa app") || norm.contains("esse jogo")) &&
+            installVerbs.any { containsWord(norm, it) }
+        ) {
+            val remembered = context.resolveAppReference()
+            if (!remembered.isNullOrBlank()) {
+                return ResolvedIntent.PlayStoreInstall(remembered, autoSelectFirst = false)
+            }
+        }
+
         // 6. Play Store: instalar/baixar app ("Vai na Play Store e instala Mini Militia")
         extractPlayStoreInstallTarget(body, norm)?.let { (appName, autoFirst) ->
             if (appName.isNotBlank() && !isAssistantSelfName(appName)) {
                 return ResolvedIntent.PlayStoreInstall(appName, autoSelectFirst = autoFirst)
+            }
+        }
+
+        // 6b. "Procura na Play Store" com contexto
+        if (norm.contains("play store") && searchVerbs.any { containsWord(norm, it) }) {
+            val remembered = context.resolveAppReference()
+            if (!remembered.isNullOrBlank() &&
+                !norm.contains(ScreenElement.normalizeToken(remembered)) &&
+                (norm.contains("essa aplicacao") || norm.contains("isso") || norm.trim().endsWith("play store"))
+            ) {
+                return ResolvedIntent.PlayStoreInstall(remembered, autoSelectFirst = false)
             }
         }
 
@@ -245,6 +296,11 @@ object IntentUnderstanding {
             } else {
                 ResolvedIntent.ContinuousVideo("next", 4500L)
             }
+        }
+
+        // 9b. Pedidos naturais de música ("quero ouvir o Leviano", "põe uma música", "procura outra música")
+        extractNaturalMusicIntent(body, norm, context)?.let { musicIntent ->
+            return musicIntent
         }
 
         // 10. Pesquisar dentro de uma aplicação ("Vai no YouTube e pesquisa Leviano")
@@ -448,6 +504,82 @@ object IntentUnderstanding {
             actions = listOf(PlannedAction(ActionType.SETTINGS_UNINSTALL_APP, target = intent.appName)),
             engineName = "Compreensão Natural",
             modelUsed = "workflow-uninstall"
+        )
+        is ResolvedIntent.PlayMusicSmart -> {
+            val cleanQuery = intent.query.trim()
+            val reply = when {
+                intent.source == "local" && cleanQuery.isNotBlank() ->
+                    "Vou procurar \"$cleanQuery\" nos teus ficheiros de música."
+                intent.source == "local" ->
+                    "Vou procurar músicas guardadas nos teus ficheiros."
+                cleanQuery.isNotBlank() ->
+                    "Vou pôr \"$cleanQuery\" a tocar agora."
+                else ->
+                    "Vou procurar uma música para ti."
+            }
+            ActionPlan(
+                reply = reply,
+                needsClarification = false,
+                clarificationQuestion = "",
+                goalCompleted = true,
+                actions = listOf(
+                    PlannedAction(
+                        action = ActionType.PLAY_MUSIC_LOCAL,
+                        target = intent.source,
+                        text = cleanQuery,
+                        direction = intent.artistHint
+                    )
+                ),
+                engineName = "Compreensão Natural",
+                modelUsed = "workflow-music"
+            )
+        }
+        is ResolvedIntent.MediaControl -> ActionPlan(
+            reply = when (intent.command) {
+                "pause" -> "Vou pausar a música."
+                "resume" -> "Vou continuar a música."
+                "next" -> "A passar para a próxima música."
+                "previous" -> "A voltar para a música anterior."
+                "stop" -> "Vou parar a música."
+                else -> "A controlar a reprodução."
+            },
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(PlannedAction(ActionType.MEDIA_CONTROL, target = intent.command)),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-media"
+        )
+        is ResolvedIntent.VolumeControl -> ActionPlan(
+            reply = when (intent.direction) {
+                "up" -> "A aumentar o volume."
+                "down" -> "A diminuir o volume."
+                else -> "A silenciar o volume."
+            },
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(PlannedAction(ActionType.VOLUME_CONTROL, target = intent.direction)),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-volume"
+        )
+        ResolvedIntent.RepeatLastAction -> ActionPlan(
+            reply = "Vou repetir o último pedido.",
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(PlannedAction(ActionType.REPEAT_LAST_ACTION)),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-repeat"
+        )
+        ResolvedIntent.GoBackContext -> ActionPlan(
+            reply = "A voltar atrás.",
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(PlannedAction(ActionType.GO_BACK_CONTEXT)),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-back"
         )
         else -> null
     }
@@ -684,6 +816,97 @@ object IntentUnderstanding {
         return normalizedCandidate.split(" ").joinToString(" ") { word ->
             word.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
         }
+    }
+
+    private fun detectVolumeCommand(norm: String): String? {
+        return when {
+            (norm.contains("aumenta") || norm.contains("sobe") || norm.contains("mais alto")) &&
+                (norm.contains("volume") || norm.contains("som")) -> "up"
+            norm == "mais alto" || norm == "aumentar volume" || norm == "aumenta volume" -> "up"
+            (norm.contains("diminui") || norm.contains("baixa") || norm.contains("reduz") || norm.contains("mais baixo")) &&
+                (norm.contains("volume") || norm.contains("som")) -> "down"
+            norm == "mais baixo" || norm == "diminuir volume" || norm == "baixar volume" -> "down"
+            norm in setOf("silencia o volume", "tira o som", "mute") -> "mute"
+            else -> null
+        }
+    }
+
+    private fun detectMediaControlCommand(norm: String): String? {
+        return when {
+            norm in setOf("pausa a musica", "pausar a musica", "pausa musica", "pausar musica") -> "pause"
+            norm in setOf("continua a musica", "continuar a musica", "retoma a musica", "toca de novo", "play na musica") -> "resume"
+            norm in setOf("proxima musica", "musica seguinte", "passa a musica", "salta a musica", "muda de musica", "avanca a musica") -> "next"
+            norm in setOf("musica anterior", "volta a musica", "anterior musica", "regressa a musica") -> "previous"
+            norm in setOf("para a musica", "parar a musica", "para musica", "parar musica", "desliga a musica") -> "stop"
+            else -> null
+        }
+    }
+
+    private fun extractLocalMusicIntent(
+        original: String,
+        norm: String,
+        context: ConversationContext
+    ): ResolvedIntent.PlayMusicSmart? {
+        val mentionsLocalFiles = norm.contains("meus ficheiros") ||
+            norm.contains("nos ficheiros") ||
+            norm.contains("aos meus ficheiros") ||
+            norm.contains("no telemovel") ||
+            norm.contains("armazenamento") ||
+            norm.contains("musica guardada") ||
+            norm.contains("musicas guardadas") ||
+            norm.contains("musica local") ||
+            norm.contains("mp3")
+        if (!mentionsLocalFiles) return null
+        val refersMusic = norm.contains("musica") || norm.contains("som") || norm.contains("audio") || norm.contains("mp3") || norm.contains("cancao")
+        if (!refersMusic) return null
+
+        val usesContext = norm.contains("essa musica") || norm.contains("este som") || norm.contains("a mesma")
+        val extracted = if (usesContext) {
+            context.resolveMusicReference().orEmpty()
+        } else {
+            Regex("""(?:procura|procurar|pesquisa|pesquisar|toca|tocar|poe|põe|ouvir)\s+(?:a\s+musica|o\s+som|a|o)?\s*([^,.;!?]+?)(?:\s+(?:nos|aos|no|na)\s+(?:meus\s+)?ficheiros|$)""")
+                .find(norm)?.groupValues?.get(1)
+                ?.replace(Regex("""\b(essa|esta|musica|som|nos|aos|meus|ficheiros|no|telemovel)\b"""), "")
+                ?.replace(Regex("""\s+"""), " ")
+                ?.trim()
+                .orEmpty()
+        }
+        val query = if (extracted.isNotBlank()) toDisplayCasing(original, extracted) else context.resolveMusicReference().orEmpty()
+        return ResolvedIntent.PlayMusicSmart(query = query, source = "local", artistHint = query)
+    }
+
+    private fun extractNaturalMusicIntent(
+        original: String,
+        norm: String,
+        context: ConversationContext
+    ): ResolvedIntent.PlayMusicSmart? {
+        if (norm.contains("youtube") || norm.contains("spotify") || norm.contains("play store")) return null
+
+        if (norm in setOf("procura outra musica", "outra musica", "toca outra musica", "poe outra musica", "muda para outra musica")) {
+            return ResolvedIntent.PlayMusicSmart(query = "", source = "auto")
+        }
+        if (norm in setOf("poe uma musica", "toca uma musica", "quero ouvir musica", "mete uma musica", "coloca uma musica", "abre uma musica")) {
+            return ResolvedIntent.PlayMusicSmart(query = "", source = "auto")
+        }
+
+        val hearRegex = Regex("""\b(?:quero\s+ouvir|poe|mete|toca|coloca|reproduz)\s+(?:a\s+musica\s+|o\s+som\s+|o\s+|a\s+|um\s+|uma\s+)?([^,.;!?]{2,60})""")
+        val m = hearRegex.find(norm) ?: return null
+        val raw = m.groupValues[1]
+            .replace(Regex("""\b(no|na|do|da|por favor|pra mim|para mim|agora|ai|aí|uma musica|musica)\b"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (raw.isBlank()) return null
+
+        val isMusicContext = norm.contains("ouvir") || norm.contains("musica") || norm.contains("som") || norm.contains("cancao") || norm.startsWith("toca ")
+        if (!isMusicContext) return null
+
+        val resolved = if (raw.contains("essa") || raw.contains("mesma")) {
+            context.resolveMusicReference().orEmpty()
+        } else {
+            toDisplayCasing(original, raw)
+        }
+        if (resolved.isBlank()) return null
+        return ResolvedIntent.PlayMusicSmart(query = resolved, source = "auto", artistHint = resolved)
     }
 
     private fun containsWord(text: String, word: String): Boolean {

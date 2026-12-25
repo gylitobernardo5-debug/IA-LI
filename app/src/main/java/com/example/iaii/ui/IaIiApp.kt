@@ -69,6 +69,7 @@ fun IaIiApp(
     onOpenOverlaySettings: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestAudioPermission: () -> Unit = {},
     onOpenBatterySettings: () -> Unit,
     onToggleOverlayService: (Boolean) -> Unit
 ) {
@@ -96,6 +97,14 @@ fun IaIiApp(
     val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
     val appResolutionNote by viewModel.appResolutionNote.collectAsStateWithLifecycle()
     val customPromptFeedback by viewModel.customPromptFeedback.collectAsStateWithLifecycle()
+    val failureMemories by viewModel.failureMemories.collectAsStateWithLifecycle()
+    val audioInputSnapshot by viewModel.audioInputSnapshot.collectAsStateWithLifecycle()
+    val voiceModelStatus by viewModel.voiceModelStatus.collectAsStateWithLifecycle()
+    val activeVoiceEngineLabel by viewModel.activeVoiceEngineLabel.collectAsStateWithLifecycle()
+    val nativeVoices by viewModel.nativeVoices.collectAsStateWithLifecycle()
+    val voiceFallbackNotice by viewModel.voiceFallbackNotice.collectAsStateWithLifecycle()
+    val isVoiceSpeaking by viewModel.isVoiceSpeaking.collectAsStateWithLifecycle()
+    val showVoiceMotorSheet by viewModel.showVoiceMotorSheet.collectAsStateWithLifecycle()
 
     val hasRealEngineConfigured = engines.any { it.enabled && it.hasApiKey }
 
@@ -103,6 +112,28 @@ fun IaIiApp(
         BackHandler {
             viewModel.navigateTo(AppDestination.ASSISTANT)
         }
+    }
+
+    if (showVoiceMotorSheet) {
+        VoiceMotorDialog(
+            settings = settings,
+            activeEngineLabel = activeVoiceEngineLabel,
+            fallbackNotice = voiceFallbackNotice,
+            isSpeaking = isVoiceSpeaking,
+            nativeVoices = nativeVoices,
+            modelStatus = voiceModelStatus,
+            onDismiss = viewModel::closeVoiceMotor,
+            onSelectMode = viewModel::setVoicePreferredMode,
+            onSelectNativeVoice = viewModel::setVoiceSelectedNativeName,
+            onSpeechRateChange = viewModel::setVoiceSpeechRate,
+            onPitchChange = viewModel::setVoicePitch,
+            onTestPhrase = viewModel::testVoiceMotorPhrase,
+            onStopPlayback = viewModel::stopVoicePlayback,
+            onRestoreDefaults = viewModel::restoreDefaultVoiceMotor,
+            onStartDownload = viewModel::startVoiceModelDownload,
+            onCancelDownload = viewModel::cancelVoiceModelDownload,
+            onDeleteModel = viewModel::deleteVoiceModel
+        )
     }
 
     assistantUi.pendingConfirmation?.let { pending ->
@@ -224,6 +255,7 @@ fun IaIiApp(
                             onOpenDiagnostics = { viewModel.navigateTo(AppDestination.DIAGNOSTICS) },
                             onPauseTask = viewModel::pauseCurrentTask,
                             onResumeTask = viewModel::resumeCurrentTask,
+                            onOpenVoiceMotor = viewModel::openVoiceMotor,
                             modifier = contentModifier
                         )
                         AppDestination.PROMPT -> CustomPromptScreen(
@@ -310,6 +342,15 @@ fun IaIiApp(
                             onTestAllVoiceModels = viewModel::testAllVoiceModels,
                             onSetAllowScreenCaptureOcr = viewModel::setAllowScreenCaptureOcr,
                             onSetAllowAndroidTtsFallback = viewModel::setAllowAndroidTtsFallback,
+                            audioInputSnapshot = audioInputSnapshot,
+                            onRefreshAudioInputs = viewModel::refreshAudioInputs,
+                            onSelectAudioInput = viewModel::selectAudioInput,
+                            audioReadGranted = viewModel.isAudioReadGranted(),
+                            onRequestAudioPermission = onRequestAudioPermission,
+                            onSetPreferredMusicSource = viewModel::setPreferredMusicSource,
+                            failureMemories = failureMemories,
+                            onClearFailureMemory = viewModel::clearFailureMemory,
+                            onOpenVoiceMotor = viewModel::openVoiceMotor,
                             modifier = contentModifier
                         )
                     }

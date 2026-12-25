@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "app_index")
@@ -68,6 +70,21 @@ data class ErrorLogEntity(
     val message: String,
     val code: String,
     val timestampMs: Long
+)
+
+@Entity(tableName = "failure_memory")
+data class FailureMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val taskType: String,
+    val appPackage: String,
+    val appLabel: String,
+    val stage: String,
+    val failureKind: String,
+    val attemptedStrategy: String,
+    val successfulStrategy: String = "",
+    val failureCount: Int = 1,
+    val successCount: Int = 0,
+    val lastAttemptMs: Long
 )
 
 @Dao
@@ -154,15 +171,34 @@ interface ErrorLogDao {
     suspend fun clear()
 }
 
+@Dao
+interface FailureMemoryDao {
+    @Query("SELECT * FROM failure_memory ORDER BY lastAttemptMs DESC LIMIT 100")
+    fun observeRecent(): Flow<List<FailureMemoryEntity>>
+
+    @Query("SELECT * FROM failure_memory WHERE taskType = :taskType AND appPackage = :appPackage AND stage = :stage ORDER BY lastAttemptMs DESC LIMIT 10")
+    suspend fun getForContext(taskType: String, appPackage: String, stage: String): List<FailureMemoryEntity>
+
+    @Query("SELECT * FROM failure_memory WHERE taskType = :taskType AND appPackage = :appPackage AND stage = :stage AND attemptedStrategy = :strategy LIMIT 1")
+    suspend fun findEntry(taskType: String, appPackage: String, stage: String, strategy: String): FailureMemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: FailureMemoryEntity)
+
+    @Query("DELETE FROM failure_memory")
+    suspend fun clear()
+}
+
 @Database(
     entities = [
         AppIndexEntity::class,
         CommandLogEntity::class,
         EngineConfigEntity::class,
         ModelCatalogEntity::class,
-        ErrorLogEntity::class
+        ErrorLogEntity::class,
+        FailureMemoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class IaIiDatabase : RoomDatabase() {
@@ -171,8 +207,31 @@ abstract class IaIiDatabase : RoomDatabase() {
     abstract fun engineConfigDao(): EngineConfigDao
     abstract fun modelCatalogDao(): ModelCatalogDao
     abstract fun errorLogDao(): ErrorLogDao
+    abstract fun failureMemoryDao(): FailureMemoryDao
 
     companion object {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `failure_memory` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `taskType` TEXT NOT NULL,
+                        `appPackage` TEXT NOT NULL,
+                        `appLabel` TEXT NOT NULL,
+                        `stage` TEXT NOT NULL,
+                        `failureKind` TEXT NOT NULL,
+                        `attemptedStrategy` TEXT NOT NULL,
+                        `successfulStrategy` TEXT NOT NULL,
+                        `failureCount` INTEGER NOT NULL,
+                        `successCount` INTEGER NOT NULL,
+                        `lastAttemptMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: IaIiDatabase? = null
 
@@ -182,7 +241,9 @@ abstract class IaIiDatabase : RoomDatabase() {
                     context.applicationContext,
                     IaIiDatabase::class.java,
                     "iaii_database"
-                ).fallbackToDestructiveMigration(dropAllTables = true)
+                )
+                    .addMigrations(MIGRATION_2_3)
+                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = false)
                     .build()
                     .also { instance = it }
             }

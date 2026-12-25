@@ -88,7 +88,10 @@ object ActionValidator {
                 }
             }
             ActionType.BACK, ActionType.HOME, ActionType.READ_SCREEN,
-            ActionType.LIKE_VISIBLE_POSTS, ActionType.STOP_LOOP -> Unit
+            ActionType.LIKE_VISIBLE_POSTS, ActionType.STOP_LOOP,
+            ActionType.PLAY_MUSIC_LOCAL, ActionType.MEDIA_CONTROL,
+            ActionType.VOLUME_CONTROL, ActionType.REPEAT_LAST_ACTION,
+            ActionType.GO_BACK_CONTEXT -> Unit
         }
 
         val assessment = SafetyPolicy.assess(

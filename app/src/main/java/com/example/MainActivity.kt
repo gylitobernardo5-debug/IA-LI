@@ -36,6 +36,12 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshDiagnostics()
     }
 
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshDiagnostics()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -45,6 +51,8 @@ class MainActivity : ComponentActivity() {
             this,
             MainViewModel.Factory(app.container)
         )[MainViewModel::class.java]
+
+        handleLaunchIntent(intent)
 
         setContent {
             IaIiTheme {
@@ -56,10 +64,25 @@ class MainActivity : ComponentActivity() {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     },
                     onRequestNotificationPermission = { requestNotificationsIfNeeded() },
+                    onRequestAudioPermission = {
+                        audioPermissionLauncher.launch(viewModel.requiredAudioReadPermission())
+                    },
                     onOpenBatterySettings = { openBatterySettings() },
                     onToggleOverlayService = { enable -> toggleOverlay(enable) }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE_MOTOR, false) == true && ::viewModel.isInitialized) {
+            viewModel.openVoiceMotor()
+            intent.removeExtra(EXTRA_OPEN_VOICE_MOTOR)
         }
     }
 
@@ -113,5 +136,9 @@ class MainActivity : ComponentActivity() {
             FloatingOverlayService.stop(this)
         }
         viewModel.refreshDiagnostics()
+    }
+
+    companion object {
+        const val EXTRA_OPEN_VOICE_MOTOR = "com.example.iaii.EXTRA_OPEN_VOICE_MOTOR"
     }
 }

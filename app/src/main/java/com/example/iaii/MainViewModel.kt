@@ -21,11 +21,15 @@ import com.example.iaii.settings.FloatingButtonPosition
 import com.example.iaii.settings.FloatingOverlayService
 import com.example.iaii.storage.CommandLogEntity
 import com.example.iaii.storage.ErrorLogEntity
+import com.example.iaii.storage.FailureMemoryEntity
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.AudioInputSnapshot
+import com.example.iaii.voice.NativeVoiceOption
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceConnectionResult
 import com.example.iaii.voice.VoiceEvent
 import com.example.iaii.voice.VoiceModelInfo
+import com.example.iaii.voice.VoiceModelStatus
 import com.example.iaii.voice.VoiceModelTestStatus
 import com.example.iaii.voice.VoiceOption
 import com.example.iaii.voice.VoiceProviderPreset
@@ -84,6 +88,20 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     val errorLogs: StateFlow<List<ErrorLogEntity>> = container.database.errorLogDao()
         .observeRecent()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val failureMemories: StateFlow<List<FailureMemoryEntity>> = container.failureMemoryManager
+        .observeRecent()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val audioInputSnapshot: StateFlow<AudioInputSnapshot> = container.audioInputManager.snapshot
+    val voiceModelStatus: StateFlow<VoiceModelStatus> = container.voiceModelManager.status
+    val activeVoiceEngineLabel: StateFlow<String> = container.speechOutputManager.activeEngineLabel
+    val nativeVoices: StateFlow<List<NativeVoiceOption>> = container.speechOutputManager.availableNativeVoices
+    val voiceFallbackNotice: StateFlow<String?> = container.speechOutputManager.fallbackNotice
+    val isVoiceSpeaking: StateFlow<Boolean> = container.speechOutputManager.isSpeaking
+
+    private val _showVoiceMotorSheet = MutableStateFlow(false)
+    val showVoiceMotorSheet: StateFlow<Boolean> = _showVoiceMotorSheet.asStateFlow()
 
     private val _engineFeedback = MutableStateFlow<String?>(null)
     val engineFeedback: StateFlow<String?> = _engineFeedback.asStateFlow()
@@ -689,10 +707,100 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         container.preferencesRepository.update { it.copy(languageTag = tag) }
     }
 
+    // --- Motor de Voz (Neural offline / Masculino nativo / API externa) ---
+
+    fun openVoiceMotor() {
+        container.voiceModelManager.refreshStatus()
+        container.speechOutputManager.loadNativeVoicesAsync()
+        _showVoiceMotorSheet.value = true
+    }
+
+    fun closeVoiceMotor() {
+        _showVoiceMotorSheet.value = false
+    }
+
+    fun setVoicePreferredMode(mode: String) {
+        container.preferencesRepository.update {
+            it.copy(
+                voicePreferredMode = mode,
+                voiceEngineEnabled = if (mode == "external_api") true else it.voiceEngineEnabled
+            )
+        }
+    }
+
+    fun setVoiceSpeechRate(rate: Float) {
+        container.preferencesRepository.update {
+            it.copy(voiceSpeechRate = rate.coerceIn(0.6f, 1.6f))
+        }
+    }
+
+    fun setVoicePitch(pitch: Float) {
+        container.preferencesRepository.update {
+            it.copy(voicePitch = pitch.coerceIn(0.6f, 1.4f))
+        }
+    }
+
+    fun setVoiceSelectedNativeName(name: String) {
+        container.preferencesRepository.update {
+            it.copy(voiceSelectedNativeName = name)
+        }
+    }
+
+    fun testVoiceMotorPhrase(phrase: String) {
+        container.speechOutputManager.speakTestPhrase(phrase)
+    }
+
+    fun stopVoicePlayback() {
+        container.speechOutputManager.stop()
+    }
+
+    fun restoreDefaultVoiceMotor() {
+        container.speechOutputManager.restoreDefaultVoiceSettings()
+    }
+
+    fun startVoiceModelDownload() {
+        container.voiceModelManager.startDownload()
+    }
+
+    fun cancelVoiceModelDownload() {
+        container.voiceModelManager.cancelDownload()
+    }
+
+    fun deleteVoiceModel() {
+        viewModelScope.launch {
+            container.voiceModelManager.deleteModel()
+        }
+    }
+
+    // --- Microfones externos / Entrada de áudio ---
+
+    fun refreshAudioInputs() {
+        container.audioInputManager.refreshDevices(settings.value.preferredAudioInputId)
+    }
+
+    fun selectAudioInput(deviceId: Int) {
+        container.preferencesRepository.update { it.copy(preferredAudioInputId = deviceId) }
+        container.audioInputManager.setPreferredDevice(deviceId)
+    }
+
+    // --- Preferência de música & Memória de falhas ---
+
+    fun setPreferredMusicSource(source: String) {
+        container.preferencesRepository.update { it.copy(preferredMusicSource = source) }
+    }
+
+    fun clearFailureMemory() {
+        viewModelScope.launch {
+            container.failureMemoryManager.clearAll()
+        }
+    }
+
     fun isAccessibilityEnabled(): Boolean = container.diagnosticsManager.isAccessibilityEnabled()
     fun isOverlayGranted(): Boolean = container.diagnosticsManager.isOverlayGranted()
     fun isMicrophoneGranted(): Boolean = container.diagnosticsManager.isMicrophoneGranted()
     fun isNotificationGranted(): Boolean = container.diagnosticsManager.isNotificationPermissionGranted()
+    fun isAudioReadGranted(): Boolean = container.musicControlManager.hasAudioReadPermission()
+    fun requiredAudioReadPermission(): String = container.musicControlManager.requiredAudioPermission()
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

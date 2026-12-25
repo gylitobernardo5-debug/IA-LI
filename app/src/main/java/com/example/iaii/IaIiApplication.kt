@@ -13,11 +13,16 @@ import com.example.iaii.engines.EngineRegistry
 import com.example.iaii.engines.EngineType
 import com.example.iaii.execution.CommandQueue
 import com.example.iaii.execution.ExecutionCoordinator
+import com.example.iaii.execution.FailureMemoryManager
+import com.example.iaii.media.MusicControlManager
 import com.example.iaii.storage.IaIiDatabase
 import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.storage.SecureKeyRepository
+import com.example.iaii.voice.AudioInputManager
+import com.example.iaii.voice.PiperSherpaEngine
 import com.example.iaii.voice.SpeechOutputManager
 import com.example.iaii.voice.VoiceEvent
+import com.example.iaii.voice.VoiceModelManager
 import com.example.iaii.voice.VoiceRecognizerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +43,17 @@ class AppContainer(context: Context) {
     val appDiscoveryManager = AppDiscoveryManager(appContext, database.appIndexDao())
     val diagnosticsManager = DiagnosticsManager(appContext)
     val commandQueue = CommandQueue()
+    val failureMemoryManager = FailureMemoryManager(database.failureMemoryDao())
+    val musicControlManager = MusicControlManager(appContext)
+    val audioInputManager = AudioInputManager(appContext)
+    val piperSherpaEngine = PiperSherpaEngine(appContext)
+    val voiceModelManager = VoiceModelManager(appContext, piperSherpaEngine)
     val speechOutputManager = SpeechOutputManager(
         context = appContext,
         preferencesRepository = preferencesRepository,
-        secureKeyRepository = secureKeyRepository
+        secureKeyRepository = secureKeyRepository,
+        piperEngine = piperSherpaEngine,
+        voiceModelManager = voiceModelManager
     )
 
     val aiOrchestrator = AiOrchestrator(
@@ -99,12 +111,20 @@ class AppContainer(context: Context) {
                     }
                 }
             }
-        }
+        },
+        failureMemoryManager = failureMemoryManager,
+        musicControlManager = musicControlManager
     )
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     init {
+        audioInputManager.startMonitoring()
+        val savedAudioId = preferencesRepository.settings.value.preferredAudioInputId
+        if (savedAudioId != -1) {
+            audioInputManager.setPreferredDevice(savedAudioId)
+        }
+
         // Evita eco do próprio assistente: pausa a escuta contínua durante a fala TTS,
         // regista o texto falado para filtrar auto-reconhecimento e retoma ao concluir.
         speechOutputManager.onSpeakingChanged = { speaking, utteranceText ->
@@ -155,6 +175,9 @@ class IaIiApplication : Application() {
     }
 
     override fun onTerminate() {
+        container.audioInputManager.stopMonitoring()
+        container.musicControlManager.shutdown()
+        container.voiceModelManager.cancelDownload()
         container.speechOutputManager.shutdown()
         container.voiceRecognizerManager.stop()
         super.onTerminate()

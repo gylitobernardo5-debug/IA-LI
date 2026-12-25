@@ -364,6 +364,7 @@ class FloatingOverlayService : Service() {
         }
 
         val openAppItem = makeMenuItem("Abrir IA GG", "#00E676")
+        val voiceMotorItem = makeMenuItem("Motor de Voz", "#00E676")
         val pauseOrResumeItem = makeMenuItem("Pausar")
         val readScreenItem = makeMenuItem("Ler ecrã")
         val closeBubbleItem = makeMenuItem("Fechar balão", "#FFC7C9")
@@ -374,6 +375,7 @@ class FloatingOverlayService : Service() {
         ).apply { topMargin = dp(4) }
 
         menuPanel.addView(openAppItem)
+        menuPanel.addView(voiceMotorItem, itemLp)
         menuPanel.addView(pauseOrResumeItem, itemLp)
         menuPanel.addView(readScreenItem, itemLp)
         menuPanel.addView(closeBubbleItem, itemLp)
@@ -388,6 +390,18 @@ class FloatingOverlayService : Service() {
             menuPanel.visibility = View.GONE
             val launch = packageManager.getLaunchIntentForPackage(packageName)
             launch?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (launch != null) {
+                try {
+                    startActivity(launch)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        attachDragBehavior(voiceMotorItem) {
+            menuPanel.visibility = View.GONE
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            launch?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            launch?.putExtra(com.example.MainActivity.EXTRA_OPEN_VOICE_MOTOR, true)
             if (launch != null) {
                 try {
                     startActivity(launch)

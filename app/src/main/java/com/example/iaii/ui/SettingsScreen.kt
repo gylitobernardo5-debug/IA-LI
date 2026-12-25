@@ -25,7 +25,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.iaii.settings.FloatingButtonPosition
+import com.example.iaii.storage.FailureMemoryEntity
 import com.example.iaii.storage.UserSettings
+import com.example.iaii.voice.AudioInputSnapshot
 import com.example.iaii.voice.VoiceModelInfo
 import com.example.iaii.voice.VoiceOption
 import java.util.Locale
@@ -66,6 +68,15 @@ fun SettingsScreen(
     onTestAllVoiceModels: (String, String, String) -> Unit = { _, _, _ -> },
     onSetAllowScreenCaptureOcr: (Boolean) -> Unit = {},
     onSetAllowAndroidTtsFallback: (Boolean) -> Unit = {},
+    audioInputSnapshot: AudioInputSnapshot = AudioInputSnapshot(),
+    onRefreshAudioInputs: () -> Unit = {},
+    onSelectAudioInput: (Int) -> Unit = {},
+    audioReadGranted: Boolean = false,
+    onRequestAudioPermission: () -> Unit = {},
+    onSetPreferredMusicSource: (String) -> Unit = {},
+    failureMemories: List<FailureMemoryEntity> = emptyList(),
+    onClearFailureMemory: () -> Unit = {},
+    onOpenVoiceMotor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -391,6 +402,129 @@ fun SettingsScreen(
                         steps = 17,
                         modifier = Modifier.testTag("max_nav_steps_slider")
                     )
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Entrada de Áudio (Microfones)",
+                    subtitle = "Dispositivo activo: ${audioInputSnapshot.activeDeviceLabel}"
+                )
+                Text(
+                    text = audioInputSnapshot.statusNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = settings.preferredAudioInputId == -1,
+                        onClick = { onSelectAudioInput(-1) },
+                        label = { Text("Microfone interno") },
+                        modifier = Modifier.testTag("audio_input_internal")
+                    )
+                    audioInputSnapshot.devices.filter { !it.isBuiltIn }.forEach { dev ->
+                        FilterChip(
+                            selected = settings.preferredAudioInputId == dev.id,
+                            onClick = { onSelectAudioInput(dev.id) },
+                            label = { Text("${dev.name} (${dev.kind.label})") },
+                            modifier = Modifier.testTag("audio_input_${dev.id}")
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRefreshAudioInputs,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("refresh_audio_inputs_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Actualizar microfones ligados")
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Música e ficheiros locais",
+                    subtitle = if (audioReadGranted) "Permissão de áudio autorizada." else "Autoriza acesso a áudio para procurar músicas guardadas no telemóvel."
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        "auto" to "Automático",
+                        "local" to "Ficheiros locais",
+                        "youtube" to "YouTube"
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = settings.preferredMusicSource == id,
+                            onClick = { onSetPreferredMusicSource(id) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("music_source_$id")
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRequestAudioPermission,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("request_audio_permission_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(if (audioReadGranted) "Acesso a músicas autorizado" else "Permitir ler músicas locais")
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Memória de falhas e estratégias",
+                    subtitle = "${failureMemories.size} registo(s) guardados localmente (sem senhas nem dados sensíveis)."
+                )
+                failureMemories.take(4).forEach { mem ->
+                    Text(
+                        text = "• ${mem.appLabel.ifBlank { mem.appPackage }} [${mem.stage}] — falhas: ${mem.failureCount}, sucessos: ${mem.successCount}${if (mem.successfulStrategy.isNotBlank()) " (melhor: ${mem.successfulStrategy})" else ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearFailureMemory,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("clear_failure_memory_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Apagar memória de falhas")
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SectionHeader(
+                    title = "Motor de Voz Masculina",
+                    subtitle = "Abre o painel completo para testar a voz, afinar velocidade/tonalidade e instalar o modelo Tugão."
+                )
+                OutlinedButton(
+                    onClick = onOpenVoiceMotor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_open_voice_motor_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Abrir Motor de Voz")
                 }
             }
         }

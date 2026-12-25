@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.storage.SecureKeyRepository
 import kotlinx.coroutines.CoroutineScope
@@ -19,19 +20,28 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
+data class NativeVoiceOption(
+    val name: String,
+    val label: String,
+    val localeTag: String,
+    val isMaleHint: Boolean,
+    val isOffline: Boolean
+)
+
 /**
- * Gestor de resposta falada da IA Ii:
- * - Quando um motor TTS externo (ElevenLabs / OpenAI / Personalizado) está ativo:
- *   sintetiza áudio MP3 natural real via HTTPS e REPRODUZ com MediaPlayer.prepareAsync()
- *   sem NUNCA cair silenciosamente na voz robótica padrão do Android!
- *   Qualquer erro (chave inválida, quota, voz em falta, rede) é comunicado via onSpeechError.
- * - O motor nativo Android só é usado quando explicitamente selecionado/desativado o externo,
- *   sendo inicializado de forma preguiçosa (lazy) para arranque rápido no Itel A50.
+ * Gestor de resposta falada da IA GG:
+ * - Suporta três modos transparentes:
+ *   1) Voz neural offline (`vits-piper-pt_PT-tugao-medium` via sherpa-onnx quando o runtime nativo está disponível).
+ *   2) Voz natural por API externa (Gemini / ElevenLabs / OpenAI / Personalizado).
+ *   3) Voz masculina calibrada nativa do Android (fallback honesto e explícito).
+ * - Nunca falha silenciosamente e nunca finge estar a usar um motor neuronal quando usa Android TTS.
  */
 class SpeechOutputManager(
     context: Context,
     private val preferencesRepository: PreferencesRepository? = null,
-    private val secureKeyRepository: SecureKeyRepository? = null
+    private val secureKeyRepository: SecureKeyRepository? = null,
+    private val piperEngine: PiperSherpaEngine? = null,
+    private val voiceModelManager: VoiceModelManager? = null
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -46,6 +56,15 @@ class SpeechOutputManager(
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
+    private val _activeEngineLabel = MutableStateFlow("Android TTS Masculino (calibrado)")
+    val activeEngineLabel: StateFlow<String> = _activeEngineLabel.asStateFlow()
+
+    private val _availableNativeVoices = MutableStateFlow<List<NativeVoiceOption>>(emptyList())
+    val availableNativeVoices: StateFlow<List<NativeVoiceOption>> = _availableNativeVoices.asStateFlow()
+
+    private val _fallbackNotice = MutableStateFlow<String?>(null)
+    val fallbackNotice: StateFlow<String?> = _fallbackNotice.asStateFlow()
+
     @Volatile
     var onSpeakingChanged: ((Boolean, String) -> Unit)? = null
 
@@ -57,8 +76,71 @@ class SpeechOutputManager(
         onSpeakingChanged?.invoke(active, text)
     }
 
+    fun loadNativeVoicesAsync() {
+        ensureNativeTtsInitialized {
+            refreshAvailableVoices()
+        }
+    }
+
+    private fun refreshAvailableVoices() {
+        val engine = tts ?: return
+        val allVoices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        val ptVoices = allVoices.filter { v ->
+            val lang = v.locale?.language?.lowercase().orEmpty()
+            lang == "pt"
+        }
+        val selectedList = if (ptVoices.isNotEmpty()) ptVoices else allVoices.take(8)
+        val mapped = selectedList.map { v ->
+            val lower = v.name.lowercase()
+            val maleHint = isMaleVoiceName(lower)
+            val localeTag = v.locale?.toLanguageTag().orEmpty()
+            val offline = !v.isNetworkConnectionRequired
+            val tag = buildString {
+                append(if (maleHint) "Masculino" else "Voz")
+                append(" • ").append(localeTag.ifBlank { "pt" })
+                if (offline) append(" • Offline")
+            }
+            NativeVoiceOption(
+                name = v.name,
+                label = "${v.name.substringAfterLast('-').ifBlank { v.name }} ($tag)",
+                localeTag = localeTag,
+                isMaleHint = maleHint,
+                isOffline = offline
+            )
+        }.sortedWith(
+            compareByDescending<NativeVoiceOption> { it.isMaleHint }
+                .thenByDescending { it.localeTag.startsWith("pt-PT", ignoreCase = true) || it.localeTag.startsWith("pt-MZ", ignoreCase = true) }
+                .thenByDescending { it.isOffline }
+                .thenBy { it.name }
+        )
+        _availableNativeVoices.value = mapped
+        applySelectedNativeVoiceAndTuning(engine)
+    }
+
+    private fun applySelectedNativeVoiceAndTuning(engine: TextToSpeech) {
+        val settings = preferencesRepository?.settings?.value
+        val rate = (settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE).coerceIn(0.6f, 1.6f)
+        val pitch = (settings?.voicePitch ?: DEFAULT_PITCH).coerceIn(0.6f, 1.4f)
+        runCatching {
+            engine.setSpeechRate(rate)
+            engine.setPitch(pitch)
+        }
+
+        val desiredName = settings?.voiceSelectedNativeName?.trim().orEmpty()
+        val voices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        val chosen: Voice? = if (desiredName.isNotBlank()) {
+            voices.firstOrNull { it.name == desiredName }
+        } else {
+            pickBestMalePortugueseVoice(voices)
+        }
+        if (chosen != null) {
+            runCatching { engine.voice = chosen }
+        }
+    }
+
     private fun ensureNativeTtsInitialized(onReady: (() -> Unit)? = null) {
         if (ready && tts != null) {
+            tts?.let { applySelectedNativeVoiceAndTuning(it) }
             onReady?.invoke()
             return
         }
@@ -71,8 +153,8 @@ class SpeechOutputManager(
             if (status == TextToSpeech.SUCCESS) {
                 val engine = tts ?: return@TextToSpeech
                 val candidates = listOf(
-                    Locale.Builder().setLanguage("pt").setRegion("MZ").build(),
                     Locale.Builder().setLanguage("pt").setRegion("PT").build(),
+                    Locale.Builder().setLanguage("pt").setRegion("MZ").build(),
                     Locale.Builder().setLanguage("pt").setRegion("BR").build(),
                     Locale.Builder().setLanguage("pt").build()
                 )
@@ -84,6 +166,7 @@ class SpeechOutputManager(
                         break
                     }
                 }
+                refreshAvailableVoices()
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         notifySpeaking(true, pendingNativeUtterance.orEmpty())
@@ -120,90 +203,174 @@ class SpeechOutputManager(
     }
 
     fun speak(message: String) {
-        val clean = message.trim().take(360)
+        val clean = message.trim().take(420)
         if (clean.isBlank()) return
 
         val settings = preferencesRepository?.settings?.value
+        val preferredMode = settings?.voicePreferredMode ?: "neural_offline"
         val preset = settings?.let { VoiceProviderPreset.fromId(it.voiceEngineProvider) }
         val externalConfigured = settings != null &&
             settings.voiceEngineEnabled &&
             preset != null &&
-            preset.supportsExternalTts
+            preset.supportsExternalTts &&
+            preferredMode == "external_api"
 
+        // 1) Modo API externa explícito
         if (externalConfigured) {
-            speakJob?.cancel()
-            stopAudioOnly()
-            speakJob = scope.launch {
-                val apiKey = withContext(Dispatchers.IO) {
-                    secureKeyRepository?.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT).orEmpty()
-                }
-                if (apiKey.isBlank()) {
-                    val err = "Voz externa (${preset.displayName}) sem API Key configurada. Adicione a chave nas Definições."
-                    if (settings.allowAndroidTtsFallback) {
-                        onSpeechError?.invoke("$err A usar síntese Android alternativa conforme configurado.")
-                        speakNativeInternal(clean)
-                    } else {
-                        onSpeechError?.invoke(err)
-                        notifySpeaking(false, "")
-                    }
-                    return@launch
-                }
-                notifySpeaking(true, clean)
-                val fallbackModels = settings.voiceWorkingModelsCsv
-                    .split(',')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                val candidateModels = buildList {
-                    val primary = settings.voiceEngineModel.trim().ifBlank { preset.defaultModel }
-                    if (primary.isNotEmpty()) add(primary)
-                    fallbackModels.forEach { if (it !in this) add(it) }
-                }.take(3)
+            speakViaExternalApi(clean, settings, preset)
+            return
+        }
 
-                var succeeded = false
-                var lastErrorMsg = "Erro desconhecido na síntese de voz."
-                for (modelCandidate in candidateModels) {
-                    val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.${preset.audioExtension}")
-                    when (
-                        val res = VoiceApiTester.synthesizeSpeech(
-                            preset = preset,
-                            baseUrl = settings.voiceEngineBaseUrl,
-                            apiKey = apiKey,
-                            model = modelCandidate,
-                            voiceId = settings.voiceEngineVoiceId,
+        // 2) Se o utilizador escolheu API externa nas definições antigas (voiceEngineEnabled=true)
+        val legacyExternal = settings != null &&
+            settings.voiceEngineEnabled &&
+            preset != null &&
+            preset.supportsExternalTts &&
+            preferredMode != "android_native" &&
+            preferredMode != "neural_offline"
+        if (legacyExternal) {
+            speakViaExternalApi(clean, settings, preset)
+            return
+        }
+
+        // 3) Modo neural offline (Tugão / sherpa-onnx) — só usa se o runtime nativo real estiver presente
+        if (preferredMode == "neural_offline") {
+            val engine = piperEngine
+            val modelDir = voiceModelManager?.getModelDirectory()
+            if (engine != null && modelDir != null) {
+                val onnx = PiperSherpaEngine.findOnnxFile(modelDir)
+                when (val readiness = engine.checkReadiness(onnx)) {
+                    PiperRuntimeStatus.Ready -> {
+                        val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
+                        val synth = engine.synthesizeToWavOrFail(
                             text = clean,
+                            modelDir = modelDir,
+                            speechRate = settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE,
                             outputFile = outFile
                         )
-                    ) {
-                        is VoiceSynthesisResult.AudioFile -> {
-                            succeeded = true
-                            playMp3Async(res.file, clean)
-                            break
-                        }
-                        is VoiceSynthesisResult.Error -> {
-                            withContext(Dispatchers.IO) { outFile.delete() }
-                            lastErrorMsg = res.message
+                        synth.onSuccess { wav ->
+                            _fallbackNotice.value = null
+                            _activeEngineLabel.value = "Tugão Neural Offline (sherpa-onnx)"
+                            playAudioAsync(wav, clean)
+                            return
+                        }.onFailure { err ->
+                            _fallbackNotice.value = err.message
+                            _activeEngineLabel.value = "Android TTS Masculino (fallback)"
+                            speakNativeInternal(clean)
+                            return
                         }
                     }
-                }
-                if (!succeeded) {
-                    val baseErr = "Erro na voz natural (${preset.displayName}): $lastErrorMsg"
-                    if (settings.allowAndroidTtsFallback) {
-                        onSpeechError?.invoke("$baseErr A usar síntese Android alternativa conforme configurado.")
+                    is PiperRuntimeStatus.Unavailable -> {
+                        _fallbackNotice.value = readiness.reason
+                        _activeEngineLabel.value = "Android TTS Masculino (fallback)"
                         speakNativeInternal(clean)
-                    } else {
-                        // Sem fallback silencioso para voz robótica Android: reporta erro real!
-                        onSpeechError?.invoke(baseErr)
-                        notifySpeaking(false, "")
+                        return
                     }
                 }
             }
-        } else {
-            if (settings != null && settings.voiceEngineEnabled && preset == VoiceProviderPreset.GROQ) {
-                onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione Gemini, ElevenLabs, OpenAI ou Android Nativo.")
-                notifySpeaking(false, "")
-                return
+        }
+
+        // 4) Voz nativa Android masculina calibrada
+        if (settings != null && settings.voiceEngineEnabled && preset == VoiceProviderPreset.GROQ && preferredMode == "external_api") {
+            onSpeechError?.invoke("Groq não suporta síntese de voz (TTS) neste endpoint. Selecione Gemini, ElevenLabs, OpenAI, Neural Offline ou Android Nativo.")
+            notifySpeaking(false, "")
+            return
+        }
+        _fallbackNotice.value = null
+        _activeEngineLabel.value = buildNativeLabel(settings?.voiceSelectedNativeName.orEmpty())
+        speakNativeInternal(clean)
+    }
+
+    fun speakTestPhrase(phrase: String = DEFAULT_TEST_PHRASE) {
+        val clean = phrase.trim().ifBlank { DEFAULT_TEST_PHRASE }
+        speak(clean)
+    }
+
+    fun restoreDefaultVoiceSettings() {
+        preferencesRepository?.update {
+            it.copy(
+                voiceSpeechRate = DEFAULT_SPEECH_RATE,
+                voicePitch = DEFAULT_PITCH,
+                voiceSelectedNativeName = "",
+                voicePreferredMode = "neural_offline"
+            )
+        }
+        tts?.let { applySelectedNativeVoiceAndTuning(it) }
+    }
+
+    private fun speakViaExternalApi(
+        clean: String,
+        settings: com.example.iaii.storage.UserSettings,
+        preset: VoiceProviderPreset
+    ) {
+        speakJob?.cancel()
+        stopAudioOnly()
+        speakJob = scope.launch {
+            val apiKey = withContext(Dispatchers.IO) {
+                secureKeyRepository?.getApiKey(VoiceApiTester.VOICE_API_KEY_SLOT).orEmpty()
             }
-            speakNativeInternal(clean)
+            if (apiKey.isBlank()) {
+                val err = "Voz externa (${preset.displayName}) sem API Key configurada. Adicione a chave nas Definições."
+                if (settings.allowAndroidTtsFallback) {
+                    onSpeechError?.invoke("$err A usar síntese Android masculina alternativa.")
+                    _activeEngineLabel.value = "Android TTS Masculino (fallback)"
+                    speakNativeInternal(clean)
+                } else {
+                    onSpeechError?.invoke(err)
+                    notifySpeaking(false, "")
+                }
+                return@launch
+            }
+            _fallbackNotice.value = null
+            _activeEngineLabel.value = "API Externa (${preset.displayName})"
+            notifySpeaking(true, clean)
+            val fallbackModels = settings.voiceWorkingModelsCsv
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val candidateModels = buildList {
+                val primary = settings.voiceEngineModel.trim().ifBlank { preset.defaultModel }
+                if (primary.isNotEmpty()) add(primary)
+                fallbackModels.forEach { if (it !in this) add(it) }
+            }.take(3)
+
+            var succeeded = false
+            var lastErrorMsg = "Erro desconhecido na síntese de voz."
+            for (modelCandidate in candidateModels) {
+                val outFile = File(appContext.cacheDir, "iaii_tts_${System.currentTimeMillis()}.${preset.audioExtension}")
+                when (
+                    val res = VoiceApiTester.synthesizeSpeech(
+                        preset = preset,
+                        baseUrl = settings.voiceEngineBaseUrl,
+                        apiKey = apiKey,
+                        model = modelCandidate,
+                        voiceId = settings.voiceEngineVoiceId,
+                        text = clean,
+                        outputFile = outFile
+                    )
+                ) {
+                    is VoiceSynthesisResult.AudioFile -> {
+                        succeeded = true
+                        playAudioAsync(res.file, clean)
+                        break
+                    }
+                    is VoiceSynthesisResult.Error -> {
+                        withContext(Dispatchers.IO) { outFile.delete() }
+                        lastErrorMsg = res.message
+                    }
+                }
+            }
+            if (!succeeded) {
+                val baseErr = "Erro na voz natural (${preset.displayName}): $lastErrorMsg"
+                if (settings.allowAndroidTtsFallback) {
+                    onSpeechError?.invoke("$baseErr A usar síntese Android masculina alternativa.")
+                    _activeEngineLabel.value = "Android TTS Masculino (fallback)"
+                    speakNativeInternal(clean)
+                } else {
+                    onSpeechError?.invoke(baseErr)
+                    notifySpeaking(false, "")
+                }
+            }
         }
     }
 
@@ -216,13 +383,13 @@ class SpeechOutputManager(
         apiKey: String,
         model: String,
         voiceId: String,
-        sampleText: String = "Olá! Eu sou a voz natural configurada na IA GG."
+        sampleText: String = DEFAULT_TEST_PHRASE
     ): String {
         stop()
         if (!preset.supportsExternalTts) {
             return if (preset == VoiceProviderPreset.ANDROID_NATIVE) {
                 speakNativeInternal(sampleText)
-                "A reproduzir amostra com voz nativa Android."
+                "A reproduzir amostra com voz masculina nativa Android."
             } else {
                 "Este fornecedor (${preset.displayName}) não suporta síntese de voz (TTS) direta."
             }
@@ -244,7 +411,8 @@ class SpeechOutputManager(
             )
         ) {
             is VoiceSynthesisResult.AudioFile -> {
-                playMp3Async(res.file, sampleText)
+                _activeEngineLabel.value = "API Externa (${preset.displayName})"
+                playAudioAsync(res.file, sampleText)
                 "A reproduzir voz natural (${preset.displayName})."
             }
             is VoiceSynthesisResult.Error -> {
@@ -255,7 +423,7 @@ class SpeechOutputManager(
         }
     }
 
-    private fun playMp3Async(file: File, utteranceText: String) {
+    private fun playAudioAsync(file: File, utteranceText: String) {
         try {
             currentAudioFile = file
             val player = MediaPlayer().apply {
@@ -281,7 +449,7 @@ class SpeechOutputManager(
                 }
                 setOnErrorListener { _, _, _ ->
                     releasePlayer()
-                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz natural.")
+                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz.")
                     notifySpeaking(false, "")
                     true
                 }
@@ -305,9 +473,18 @@ class SpeechOutputManager(
             ensureNativeTtsInitialized()
             return
         }
+        tts?.let { applySelectedNativeVoiceAndTuning(it) }
         pendingNativeUtterance = message
         notifySpeaking(true, message)
         tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "iaii_tts_${System.currentTimeMillis()}")
+    }
+
+    private fun buildNativeLabel(selectedName: String): String {
+        return if (selectedName.isBlank()) {
+            "Android TTS Masculino (calibrado)"
+        } else {
+            "Android TTS (${selectedName.substringAfterLast('-')})"
+        }
     }
 
     fun stop() {
@@ -358,5 +535,33 @@ class SpeechOutputManager(
         }
         tts = null
         ready = false
+    }
+
+    companion object {
+        const val DEFAULT_TEST_PHRASE =
+            "Olá, estou pronto. Sou o GG, o teu assistente. Diz-me o que queres fazer e vamos tratar disso."
+        const val DEFAULT_SPEECH_RATE = 0.96f
+        const val DEFAULT_PITCH = 0.86f
+
+        fun isMaleVoiceName(rawName: String): Boolean {
+            val lower = rawName.lowercase()
+            return listOf("male", "mascul", "man", "homem", "ptb", "ptd", "ptg", "sfb", "tugao", "duarte", "antonio", "joao", "pedro", "miguel")
+                .any { lower.contains(it) } &&
+                !listOf("female", "femin", "woman", "mulher", "maria", "ines", "joana", "sofia", "ptf", "sfa")
+                    .any { lower.contains(it) }
+        }
+
+        fun pickBestMalePortugueseVoice(voices: List<Voice>): Voice? {
+            if (voices.isEmpty()) return null
+            return voices
+                .filter { it.locale?.language?.equals("pt", ignoreCase = true) == true }
+                .sortedWith(
+                    compareByDescending<Voice> { isMaleVoiceName(it.name) }
+                        .thenByDescending { it.locale?.country.equals("PT", ignoreCase = true) || it.locale?.country.equals("MZ", ignoreCase = true) }
+                        .thenByDescending { !it.isNetworkConnectionRequired }
+                        .thenByDescending { it.quality }
+                )
+                .firstOrNull()
+        }
     }
 }

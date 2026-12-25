@@ -8,6 +8,7 @@ import com.example.iaii.applications.AppDiscoveryManager
 import com.example.iaii.applications.AppFuzzyMatcher
 import com.example.iaii.applications.AppMatchResult
 import com.example.iaii.execution.ChoiceOption
+import com.example.iaii.execution.FailureMemoryManager
 import com.example.iaii.execution.TaskState
 import com.example.iaii.execution.TaskStateMachine
 import kotlinx.coroutines.CancellationException
@@ -33,7 +34,8 @@ data class WorkflowOutcome(
  */
 class SmartWorkflows(
     private val appDiscoveryManager: AppDiscoveryManager,
-    private val serviceProvider: () -> IaIiAccessibilityService? = { IaIiAccessibilityService.instance }
+    private val serviceProvider: () -> IaIiAccessibilityService? = { IaIiAccessibilityService.instance },
+    private val failureMemoryManager: FailureMemoryManager? = null
 ) {
 
     // -------------------------------------------------------------------------
@@ -167,6 +169,14 @@ class SmartWorkflows(
             timeoutMs = 12_000L
         )
         if (resultSnap == null || resultSnap.elements.isEmpty()) {
+            failureMemoryManager?.recordFailure(
+                taskType = "playstore_install",
+                appPackage = PLAY_STORE_PACKAGE,
+                appLabel = "Play Store",
+                stage = "read_results",
+                failureKind = "empty_accessibility_tree",
+                attemptedStrategy = "accessibility_tree"
+            )
             val ocrNote = visionFallback?.invoke()
             return WorkflowOutcome(false, formatUnreadableScreenMessage("Play Store", ocrNote))
         }
@@ -443,6 +453,7 @@ class SmartWorkflows(
         openFirstResult: Boolean = false,
         preferShort: Boolean = false,
         onStatus: (String) -> Unit,
+        onNarrate: (String) -> Unit = {},
         visionFallback: (suspend () -> String?)? = null
     ): WorkflowOutcome {
         val cleanApp = appTarget.trim()
@@ -460,9 +471,19 @@ class SmartWorkflows(
             return WorkflowOutcome(false, "Não encontrei a aplicação \"$cleanApp\" instalada neste dispositivo.")
         }
 
-        onStatus("A abrir $cleanApp...")
+        val openMsg = "A abrir $cleanApp para procurar $cleanQuery."
+        onStatus(openMsg)
+        onNarrate(openMsg)
         val launched = appDiscoveryManager.launchApp(resolvedPkg)
         if (!launched) {
+            failureMemoryManager?.recordFailure(
+                taskType = "search_in_app",
+                appPackage = resolvedPkg,
+                appLabel = cleanApp,
+                stage = "open_app",
+                failureKind = "launch_failed",
+                attemptedStrategy = "package_launch"
+            )
             return WorkflowOutcome(false, "Não foi possível abrir $cleanApp.")
         }
         val openedSnap = waitForPhase(
@@ -538,9 +559,24 @@ class SmartWorkflows(
             )
 
         if (afterSnap == null || afterSnap.elements.isEmpty()) {
+            failureMemoryManager?.recordFailure(
+                taskType = "search_in_app",
+                appPackage = resolvedPkg,
+                appLabel = cleanApp,
+                stage = "read_results",
+                failureKind = "empty_accessibility_tree",
+                attemptedStrategy = "accessibility_tree"
+            )
             val ocrNote = visionFallback?.invoke()
             return WorkflowOutcome(false, formatUnreadableScreenMessage(cleanApp, ocrNote))
         }
+        failureMemoryManager?.recordSuccess(
+            taskType = "search_in_app",
+            appPackage = resolvedPkg,
+            appLabel = cleanApp,
+            stage = "read_results",
+            strategyUsed = "accessibility_tree"
+        )
 
         if (!openFirstResult) {
             val mediaResults = ScreenStateAnalyzer.findMediaResults(afterSnap, cleanQuery, preferShort, maxCount = 4)
@@ -1179,11 +1215,16 @@ class SmartWorkflows(
         fun findTopPlayStoreMatches(
             snapshot: ScreenSnapshot,
             requestedName: String,
-            maxCount: Int = 4
+            maxCount: Int = 4,
+            preferredDeveloperHint: String = ""
         ): List<ScreenElement> {
             val queryNorm = ScreenElement.normalizeToken(requestedName)
             if (queryNorm.isEmpty()) return emptyList()
             val queryTokens = queryNorm.split(Regex("\\s+")).filter { it.length >= 2 }
+            val devHintNorm = ScreenElement.normalizeToken(
+                preferredDeveloperHint.ifBlank { inferDeveloperHint(queryNorm) }
+            )
+            val wantsMaxVariant = queryNorm.contains("max")
 
             return snapshot.elements
                 .filter { el ->
@@ -1201,7 +1242,7 @@ class SmartWorkflows(
                 }
                 .mapNotNull { el ->
                     val labelNorm = ScreenElement.normalizeToken(el.displayLabel)
-                    val score = when {
+                    var score = when {
                         labelNorm == queryNorm -> 100
                         labelNorm.startsWith(queryNorm) -> 92
                         labelNorm.contains(queryNorm) -> 85
@@ -1209,12 +1250,32 @@ class SmartWorkflows(
                         queryTokens.size == 1 && labelNorm.split(Regex("""[\s\-:]+""")).contains(queryTokens[0]) -> 70
                         else -> 0
                     }
-                    if (score >= 70) el to score else null
+                    // Distingue claramente Free Fire MAX vs Free Fire normal
+                    val labelIsMax = labelNorm.split(Regex("""[\s\-:]+""")).contains("max")
+                    if (score > 0 && wantsMaxVariant && !labelIsMax) {
+                        score -= 22
+                    } else if (score > 0 && !wantsMaxVariant && labelIsMax) {
+                        score -= 12
+                    }
+                    // Bónus quando o programador esperado (ex.: Garena) está presente no rótulo/descrição
+                    if (score > 0 && devHintNorm.isNotBlank() && labelNorm.contains(devHintNorm)) {
+                        score += 10
+                    }
+                    if (score >= 60) el to score else null
                 }
                 .sortedWith(compareByDescending<Pair<ScreenElement, Int>> { it.second }.thenBy { it.first.bounds.top })
                 .distinctBy { ScreenElement.normalizeToken(it.first.displayLabel) }
                 .take(maxCount)
                 .map { it.first }
+        }
+
+        private fun inferDeveloperHint(normalizedQuery: String): String {
+            return when {
+                normalizedQuery.contains("free fire") -> "garena"
+                normalizedQuery.contains("whatsapp") -> "whatsapp"
+                normalizedQuery.contains("mini militia") -> "miniclip"
+                else -> ""
+            }
         }
 
         fun findBestPlayStoreMatch(snapshot: ScreenSnapshot, requestedName: String): ScreenElement? {

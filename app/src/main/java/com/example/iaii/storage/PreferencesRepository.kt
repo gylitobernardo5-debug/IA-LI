@@ -31,7 +31,14 @@ data class UserSettings(
     val customPrompt: String = "",
     val customPromptEnabled: Boolean = false,
     val allowScreenCaptureOcr: Boolean = false,
-    val allowAndroidTtsFallback: Boolean = false
+    val allowAndroidTtsFallback: Boolean = false,
+    val voiceSpeechRate: Float = 0.96f,
+    val voicePitch: Float = 0.86f,
+    val voiceSelectedNativeName: String = "",
+    val voicePreferredMode: String = "neural_offline",
+    val preferredAudioInputId: Int = -1,
+    val preferredMusicSource: String = "auto",
+    val maxRecoveryRetries: Int = 3
 )
 
 class PreferencesRepository(context: Context) {
@@ -69,7 +76,14 @@ class PreferencesRepository(context: Context) {
             customPrompt = prefs.getString(KEY_CUSTOM_PROMPT, "") ?: "",
             customPromptEnabled = prefs.getBoolean(KEY_CUSTOM_PROMPT_ENABLED, false),
             allowScreenCaptureOcr = prefs.getBoolean(KEY_ALLOW_SCREEN_CAPTURE_OCR, false),
-            allowAndroidTtsFallback = prefs.getBoolean(KEY_ALLOW_ANDROID_TTS_FALLBACK, false)
+            allowAndroidTtsFallback = prefs.getBoolean(KEY_ALLOW_ANDROID_TTS_FALLBACK, false),
+            voiceSpeechRate = prefs.getFloat(KEY_VOICE_SPEECH_RATE, 0.96f).coerceIn(0.6f, 1.6f),
+            voicePitch = prefs.getFloat(KEY_VOICE_PITCH, 0.86f).coerceIn(0.6f, 1.4f),
+            voiceSelectedNativeName = prefs.getString(KEY_VOICE_NATIVE_NAME, "") ?: "",
+            voicePreferredMode = prefs.getString(KEY_VOICE_PREFERRED_MODE, "neural_offline") ?: "neural_offline",
+            preferredAudioInputId = prefs.getInt(KEY_PREFERRED_AUDIO_INPUT, -1),
+            preferredMusicSource = prefs.getString(KEY_PREFERRED_MUSIC_SOURCE, "auto") ?: "auto",
+            maxRecoveryRetries = prefs.getInt(KEY_MAX_RECOVERY_RETRIES, 3).coerceIn(1, 5)
         )
     }
 
@@ -100,6 +114,13 @@ class PreferencesRepository(context: Context) {
             .putBoolean(KEY_CUSTOM_PROMPT_ENABLED, updated.customPromptEnabled)
             .putBoolean(KEY_ALLOW_SCREEN_CAPTURE_OCR, updated.allowScreenCaptureOcr)
             .putBoolean(KEY_ALLOW_ANDROID_TTS_FALLBACK, updated.allowAndroidTtsFallback)
+            .putFloat(KEY_VOICE_SPEECH_RATE, updated.voiceSpeechRate.coerceIn(0.6f, 1.6f))
+            .putFloat(KEY_VOICE_PITCH, updated.voicePitch.coerceIn(0.6f, 1.4f))
+            .putString(KEY_VOICE_NATIVE_NAME, updated.voiceSelectedNativeName)
+            .putString(KEY_VOICE_PREFERRED_MODE, updated.voicePreferredMode)
+            .putInt(KEY_PREFERRED_AUDIO_INPUT, updated.preferredAudioInputId)
+            .putString(KEY_PREFERRED_MUSIC_SOURCE, updated.preferredMusicSource)
+            .putInt(KEY_MAX_RECOVERY_RETRIES, updated.maxRecoveryRetries.coerceIn(1, 5))
             .apply()
         _settings.value = updated
     }
@@ -138,5 +159,12 @@ class PreferencesRepository(context: Context) {
         private const val KEY_CUSTOM_PROMPT_ENABLED = "custom_prompt_enabled"
         private const val KEY_ALLOW_SCREEN_CAPTURE_OCR = "allow_screen_capture_ocr"
         private const val KEY_ALLOW_ANDROID_TTS_FALLBACK = "allow_android_tts_fallback"
+        private const val KEY_VOICE_SPEECH_RATE = "voice_speech_rate"
+        private const val KEY_VOICE_PITCH = "voice_pitch"
+        private const val KEY_VOICE_NATIVE_NAME = "voice_native_name"
+        private const val KEY_VOICE_PREFERRED_MODE = "voice_preferred_mode"
+        private const val KEY_PREFERRED_AUDIO_INPUT = "preferred_audio_input"
+        private const val KEY_PREFERRED_MUSIC_SOURCE = "preferred_music_source"
+        private const val KEY_MAX_RECOVERY_RETRIES = "max_recovery_retries"
     }
 }

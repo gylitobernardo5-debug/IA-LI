@@ -20,6 +20,12 @@
     <!-- Notificações Android 13+ para estado e paragem de emergência do serviço -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Leitura autorizada apenas de ficheiros de áudio/música locais (MediaStore) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <!-- Descoberta de aplicações instaladas para abertura e resolução de nomes -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"

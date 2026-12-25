@@ -82,6 +82,7 @@ fun AssistantScreen(
     onOpenDiagnostics: () -> Unit = {},
     onPauseTask: () -> Unit = {},
     onResumeTask: () -> Unit = {},
+    onOpenVoiceMotor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var typedCommand by remember { mutableStateOf("") }
@@ -143,6 +144,14 @@ fun AssistantScreen(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Motor de Voz") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenVoiceMotor()
+                            },
+                            modifier = Modifier.testTag("menu_open_voice_motor")
+                        )
                         DropdownMenuItem(
                             text = { Text("Ler ecrã agora") },
                             onClick = {
