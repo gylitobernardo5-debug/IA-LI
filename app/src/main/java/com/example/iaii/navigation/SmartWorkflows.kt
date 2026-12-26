@@ -365,12 +365,30 @@ class SmartWorkflows(
         awaitIfPaused(isPausedProvider, onStatus)
         stateMachine?.transition(TaskState.EXECUTING_ACTION, "A localizar botão Instalar")
 
+        // Observa primeiro sem scroll: aguarda o botão Instalar renderizar na página de detalhes.
         var installBtn = service.findInstallButton()
+        var waitTicks = 0
+        while (installBtn == null && waitTicks < 6 && currentCoroutineContext().isActive) {
+            delay(400L)
+            val liveCheck = service.captureCurrentSnapshot()
+            val liveStatus = detectPlayStoreInstallStatus(liveCheck)
+            if (liveStatus == InstallStatus.INSTALLED) {
+                return WorkflowOutcome(true, "$cleanName já está instalado. Queres abrir o jogo ou continuar a conversar?")
+            }
+            if (liveStatus == InstallStatus.IN_PROGRESS) {
+                stateMachine?.confirmInstallStarted(cleanName)
+                return WorkflowOutcome(true, "A transferência/instalação de \"$cleanName\" já está em curso.")
+            }
+            installBtn = service.findInstallButton()
+            waitTicks++
+        }
+
+        // Só faz scroll se o botão Instalar realmente não estiver visível no ecrã atual.
         var scrollTries = 0
         while (installBtn == null && scrollTries < 2 && currentCoroutineContext().isActive) {
             scrollTries++
             service.scroll("down")
-            delay(450L)
+            delay(550L)
             installBtn = service.findInstallButton()
         }
         if (installBtn == null) {
@@ -382,8 +400,28 @@ class SmartWorkflows(
 
         onStatus("A iniciar a instalação de \"$cleanName\"...")
         val installLabel = installBtn.text.ifBlank { installBtn.contentDescription.ifBlank { "Instalar" } }
-        val clickedInstall = service.findAndClickWithFallback(installLabel) ||
-            service.clickElementBounds(installBtn.bounds)
+        var clickedInstall = service.findAndClick(installLabel)
+        if (!clickedInstall) {
+            // Recuperação de clique: actualiza a árvore, verifica se já mudou de estado ou abriu diálogo,
+            // e só então executa gesto permitido sobre os limites actuais do botão.
+            delay(250L)
+            val refreshedSnap = service.captureCurrentSnapshot()
+            val refreshedStatus = detectPlayStoreInstallStatus(refreshedSnap)
+            if (refreshedStatus == InstallStatus.IN_PROGRESS) {
+                clickedInstall = true
+            } else if (refreshedStatus == InstallStatus.INSTALLED) {
+                return WorkflowOutcome(true, "$cleanName já está instalado. Queres abrir o jogo ou continuar a conversar?")
+            } else if (hasPlayStoreUserInterventionDialog(refreshedSnap)) {
+                stateMachine?.transition(TaskState.WAITING_SYSTEM_CONFIRMATION, "Play Store aguarda confirmação")
+                return WorkflowOutcome(
+                    true,
+                    "A Play Store abriu um diálogo de confirmação para \"$cleanName\"."
+                )
+            } else {
+                val freshBtn = service.findInstallButton() ?: installBtn
+                clickedInstall = service.clickElementBounds(freshBtn.bounds)
+            }
+        }
         if (!clickedInstall) {
             return WorkflowOutcome(false, "Não foi possível carregar no botão Instalar de \"$cleanName\".")
         }

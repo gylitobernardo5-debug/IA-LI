@@ -108,7 +108,7 @@ fun VoiceEngineSection(
         ) {
             androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (settings.voiceEngineEnabled) "Voz natural externa ativa" else "Usar voz nativa Android",
+                    text = if (settings.voiceEngineEnabled) "Voz natural externa ativa" else "Usar motor local configurado",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
@@ -134,20 +134,16 @@ fun VoiceEngineSection(
             ) {
                 androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Alternativa Android TTS se a API falhar",
-                        style = MaterialTheme.typography.bodySmall
+                        text = "Sem fallback automático para Android TTS",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Desativado por padrão. Se ativo, avisa o erro real e usa a síntese Android.",
+                        text = "Se a voz externa falhar, o IA GG mostra o erro real e mantém o texto. O Android TTS só é usado se o escolher manualmente.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Switch(
-                    checked = settings.allowAndroidTtsFallback,
-                    onCheckedChange = onSetAllowAndroidTtsFallback,
-                    modifier = Modifier.testTag("allow_android_tts_fallback_switch")
-                )
             }
         }
 

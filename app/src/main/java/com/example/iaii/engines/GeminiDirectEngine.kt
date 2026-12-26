@@ -8,7 +8,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStreamReader
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -81,6 +83,168 @@ class GeminiDirectEngine(
         }
 
         executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+    }
+
+    /**
+     * Executa streaming SSE real (`:streamGenerateContent?alt=sse`) para que a voz natural
+     * comece a falar a primeira frase enquanto o Gemini continua a gerar o restante da resposta.
+     * Caso o endpoint devolva 400/404/não suportado, cai automaticamente para `complete(...)`.
+     */
+    suspend fun completeStreaming(
+        config: EngineConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        onReplyChunk: (String) -> Unit
+    ): EngineCompletionResult = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext EngineCompletionResult.Failure(
+                engineId = config.id,
+                engineName = config.displayName,
+                message = "Chave de API do Google Gemini não configurada.",
+                healthStatus = ModelHealthStatus.API_KEY_ERROR
+            )
+        }
+        val cleanBase = config.baseUrl.trim().trimEnd('/').ifBlank { EngineType.GOOGLE_GEMINI.defaultBaseUrl }
+        if (!cleanBase.startsWith("https://")) {
+            return@withContext EngineCompletionResult.Failure(
+                engineId = config.id,
+                engineName = config.displayName,
+                message = "URL base inválida para Google Gemini. Utilize HTTPS.",
+                healthStatus = ModelHealthStatus.INCOMPATIBLE
+            )
+        }
+        val modelId = config.selectedModel.trim().removePrefix("models/")
+            .ifBlank { EngineType.GOOGLE_GEMINI.defaultModel }
+
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().apply {
+                    put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                }
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.15)
+                    put("maxOutputTokens", 1400)
+                    put("responseMimeType", "application/json")
+                }
+            )
+        }
+
+        val request = Request.Builder()
+            .url("$cleanBase/models/$modelId:streamGenerateContent?alt=sse")
+            .addHeader("x-goog-api-key", apiKey.trim())
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val start = System.currentTimeMillis()
+        var emittedAny = false
+        val rawAccumulator = StringBuilder()
+        val extractor = JsonReplyStreamExtractor { segment ->
+            emittedAny = true
+            onReplyChunk(segment)
+        }
+
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val code = response.code
+                    val errBody = response.body?.string().orEmpty()
+                    if (!emittedAny && (code == 400 || code == 404)) {
+                        return@withContext executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+                    }
+                    val errDetail = parseErrorMessage(errBody).ifBlank { "HTTP $code" }
+                    val status = classifyHttpStatus(code, errDetail)
+                    return@withContext EngineCompletionResult.Failure(
+                        engineId = config.id,
+                        engineName = config.displayName,
+                        message = when (status) {
+                            ModelHealthStatus.API_KEY_ERROR -> "Chave Gemini inválida ou sem permissão ($errDetail)."
+                            ModelHealthStatus.QUOTA_EXHAUSTED -> "Quota ou limite Gemini atingido ($errDetail)."
+                            ModelHealthStatus.INCOMPATIBLE -> "Modelo incompatível com texto ($errDetail)."
+                            else -> "Modelo indisponível ($errDetail)."
+                        },
+                        httpCode = code,
+                        isRateLimitOrQuota = status == ModelHealthStatus.QUOTA_EXHAUSTED,
+                        isTransient = code == 429 || code == 500 || code == 503 || code == 504,
+                        healthStatus = status
+                    )
+                }
+
+                val stream = response.body?.byteStream()
+                    ?: return@withContext executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val current = line?.trim().orEmpty()
+                        if (!current.startsWith("data:")) continue
+                        val data = current.removePrefix("data:").trim()
+                        if (data.isEmpty() || data == "[DONE]") continue
+                        val delta = runCatching { extractCandidateText(data) }.getOrDefault("")
+                        if (delta.isNotEmpty()) {
+                            rawAccumulator.append(delta)
+                            extractor.feed(delta)
+                        }
+                    }
+                }
+                extractor.flush()
+
+                val fullText = rawAccumulator.toString().trim()
+                if (fullText.isBlank()) {
+                    return@withContext EngineCompletionResult.Failure(
+                        engineId = config.id,
+                        engineName = config.displayName,
+                        message = "O modelo devolveu uma resposta vazia em streaming.",
+                        healthStatus = ModelHealthStatus.UNAVAILABLE
+                    )
+                }
+
+                EngineCompletionResult.Success(
+                    rawText = fullText,
+                    engineId = config.id,
+                    engineName = config.displayName,
+                    modelUsed = modelId,
+                    latencyMs = System.currentTimeMillis() - start
+                )
+            }
+        } catch (_: SocketTimeoutException) {
+            if (!emittedAny) {
+                return@withContext executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+            }
+            EngineCompletionResult.Failure(
+                engineId = config.id,
+                engineName = config.displayName,
+                message = "Tempo limite excedido ao receber streaming do Google Gemini.",
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
+            )
+        } catch (e: IOException) {
+            if (!emittedAny) {
+                return@withContext executeGenerateRequest(cleanBase, config, apiKey, modelId, payload)
+            }
+            EngineCompletionResult.Failure(
+                engineId = config.id,
+                engineName = config.displayName,
+                message = "Erro de rede durante streaming do Google Gemini: ${e.localizedMessage ?: "sem ligação"}",
+                isTransient = true,
+                healthStatus = ModelHealthStatus.UNAVAILABLE
+            )
+        }
     }
 
     override suspend fun probeModel(
@@ -334,5 +498,98 @@ class GeminiDirectEngine(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+/**
+ * Extrai incrementalmente frases completas do campo `"reply":"..."` enquanto o JSON
+ * ainda está a chegar via streaming SSE, respeitando escapes JSON e sequências `\uXXXX`.
+ */
+internal class JsonReplyStreamExtractor(
+    private val onSegment: (String) -> Unit
+) {
+    private enum class State { SEARCH_KEY, IN_VALUE, IN_ESCAPE, IN_UNICODE, DONE }
+
+    private val rawWindow = StringBuilder()
+    private val pendingSpeech = StringBuilder()
+    private val unicodeBuf = StringBuilder()
+    private var state = State.SEARCH_KEY
+    private var emittedCount = 0
+
+    fun feed(chunk: String) {
+        for (ch in chunk) {
+            when (state) {
+                State.SEARCH_KEY -> {
+                    rawWindow.append(ch)
+                    if (rawWindow.length > 256) {
+                        rawWindow.delete(0, rawWindow.length - 128)
+                    }
+                    if (ch == '"' && REPLY_VALUE_START.containsMatchIn(rawWindow)) {
+                        state = State.IN_VALUE
+                        rawWindow.setLength(0)
+                    }
+                }
+                State.IN_VALUE -> {
+                    when (ch) {
+                        '"' -> {
+                            flush()
+                            state = State.DONE
+                        }
+                        '\\' -> state = State.IN_ESCAPE
+                        else -> appendDecoded(ch)
+                    }
+                }
+                State.IN_ESCAPE -> {
+                    when (ch) {
+                        '"' -> { appendDecoded('"'); state = State.IN_VALUE }
+                        '\\' -> { appendDecoded('\\'); state = State.IN_VALUE }
+                        '/' -> { appendDecoded('/'); state = State.IN_VALUE }
+                        'n' -> { appendDecoded(' '); state = State.IN_VALUE }
+                        'r' -> { state = State.IN_VALUE }
+                        't' -> { appendDecoded(' '); state = State.IN_VALUE }
+                        'u' -> {
+                            unicodeBuf.setLength(0)
+                            state = State.IN_UNICODE
+                        }
+                        else -> { appendDecoded(ch); state = State.IN_VALUE }
+                    }
+                }
+                State.IN_UNICODE -> {
+                    unicodeBuf.append(ch)
+                    if (unicodeBuf.length == 4) {
+                        val code = unicodeBuf.toString().toIntOrNull(16)
+                        if (code != null) appendDecoded(code.toChar())
+                        state = State.IN_VALUE
+                    }
+                }
+                State.DONE -> return
+            }
+        }
+    }
+
+    fun flush() {
+        val tail = pendingSpeech.toString().trim().replace(Regex("""\s+"""), " ")
+        pendingSpeech.setLength(0)
+        if (tail.isNotEmpty()) {
+            emittedCount++
+            onSegment(tail)
+        }
+    }
+
+    private fun appendDecoded(ch: Char) {
+        pendingSpeech.append(ch)
+        val minCharsForSentence = if (emittedCount == 0) 14 else 22
+        val maxCharsBeforeClause = if (emittedCount == 0) 48 else 90
+        val currentLen = pendingSpeech.length
+        val isSentenceEnd = ch == '.' || ch == '!' || ch == '?' || ch == ';' || ch == ':' || ch == '…'
+        val isClauseEnd = ch == ',' && currentLen >= maxCharsBeforeClause
+        val isForcedBreak = ch == ' ' && currentLen >= if (emittedCount == 0) 72 else 140
+        if ((isSentenceEnd && currentLen >= minCharsForSentence) || isClauseEnd || isForcedBreak) {
+            flush()
+        }
+    }
+
+    companion object {
+        private val REPLY_VALUE_START = Regex(""""reply"\s*:\s*"$""")
     }
 }

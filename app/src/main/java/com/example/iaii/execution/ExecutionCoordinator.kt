@@ -684,8 +684,14 @@ class ExecutionCoordinator(
             recordHistory("user", currentCommandText)
         }
 
-        when (
-            val outcome = aiRepository.planCommand(
+        val streamSessionId = if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1) {
+            speechOutputManager?.beginStreamingSpeech()
+        } else {
+            null
+        }
+        var streamedAnyChunk = false
+        val outcome = try {
+            aiRepository.planCommand(
                 command = currentCommandText,
                 sanitizedScreenSummary = screenSummary,
                 relevantApps = relevantApps,
@@ -693,15 +699,33 @@ class ExecutionCoordinator(
                 stepIndex = currentAutonomousStep,
                 maxSteps = MAX_AUTONOMOUS_STEPS,
                 previousStepOutcomes = currentStepOutcomes.toList(),
-                taskStateSummary = taskStateMachine.context.toPromptContext()
+                taskStateSummary = taskStateMachine.context.toPromptContext(),
+                onReplyChunk = if (streamSessionId != null) {
+                    { chunk ->
+                        streamedAnyChunk = true
+                        speechOutputManager?.enqueueStreamingChunk(streamSessionId, chunk)
+                    }
+                } else {
+                    null
+                }
             )
-        ) {
-            is AiPlanOutcome.AllFailed -> handleFailure(outcome.message)
-            is AiPlanOutcome.Success -> applyPlanAndRun(outcome.plan, outcome.fallbackUsed)
+        } finally {
+            if (streamSessionId != null) {
+                speechOutputManager?.finishStreamingSpeech(streamSessionId)
+            }
+        }
+        when (outcome) {
+            is AiPlanOutcome.AllFailed -> {
+                if (streamSessionId != null && !streamedAnyChunk) {
+                    speechOutputManager?.stop()
+                }
+                handleFailure(outcome.message)
+            }
+            is AiPlanOutcome.Success -> applyPlanAndRun(outcome.plan, outcome.fallbackUsed, alreadyStreamedSpeech = streamedAnyChunk)
         }
     }
 
-    private suspend fun applyPlanAndRun(plan: ActionPlan, fallbackUsed: Boolean) {
+    private suspend fun applyPlanAndRun(plan: ActionPlan, fallbackUsed: Boolean, alreadyStreamedSpeech: Boolean = false) {
         currentEngineUsed = "${plan.engineName} (${plan.modelUsed})"
         currentGoalCompleted = plan.goalCompleted
 
@@ -723,7 +747,8 @@ class ExecutionCoordinator(
             }
         )
 
-        // Evita pedidos TTS duplicados: workflows multi-passo já falam o resultado final verificado.
+        // Evita pedidos TTS duplicados: workflows multi-passo já falam o resultado final verificado,
+        // e respostas em streaming já começaram a falar enquanto eram geradas.
         val isWorkflowThatSpeaksResult = plan.actions.any {
             it.action == ActionType.PLAYSTORE_INSTALL ||
                 it.action == ActionType.SEARCH_IN_APP ||
@@ -731,7 +756,7 @@ class ExecutionCoordinator(
                 it.action == ActionType.LIKE_VISIBLE_POSTS ||
                 it.action == ActionType.SETTINGS_UNINSTALL_APP
         }
-        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1 && !isWorkflowThatSpeaksResult) {
+        if (preferencesRepository.settings.value.ttsEnabled && currentAutonomousStep == 1 && !alreadyStreamedSpeech && !isWorkflowThatSpeaksResult) {
             speechOutputManager?.speak(replyText)
         }
 

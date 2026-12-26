@@ -1,0 +1,209 @@
+name: IA GG Android APK
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ia-gg-android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "21"
+  GRADLE_VERSION: "9.3.1"
+  SHERPA_ONNX_AAR_NAME: "sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+  SHERPA_ONNX_AAR_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
+  SHERPA_ONNX_AAR_SHA256: "b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
+
+jobs:
+  build:
+    name: Build & Verify IA GG Debug APK (ARMv7 armeabi-v7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Configure Android SDK and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR=""
+          for dir in \
+            "${ANDROID_SDK_ROOT:-}" \
+            "${ANDROID_HOME:-}" \
+            "/usr/local/lib/android/sdk" \
+            "$HOME/Android/Sdk" \
+            "/opt/android/sdk"; do
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+              SDK_DIR="$dir"
+              break
+            fi
+          done
+          if [ -z "$SDK_DIR" ]; then
+            SDK_DIR="$HOME/Android/Sdk"
+            mkdir -p "$SDK_DIR"
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+
+          mkdir -p "$SDK_DIR/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
+
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -n "$SDKMANAGER" ]; then
+            set +e
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" >/dev/null 2>&1
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-37" || \
+              echo "::warning::platforms;android-37.0 not pre-installed; AGP will resolve automatically."
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;37.0.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 "build-tools;37.0.0" || \
+              echo "::warning::build-tools;37.0.0 not pre-installed; AGP will resolve automatically."
+            set -o pipefail
+            set -e
+          fi
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Ensure verified sherpa-onnx 1.13.8 AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs
+          AAR_PATH="app/libs/${SHERPA_ONNX_AAR_NAME}"
+          if [ ! -s "$AAR_PATH" ] || [ "$(sha256sum "$AAR_PATH" | awk '{print $1}')" != "$SHERPA_ONNX_AAR_SHA256" ]; then
+            rm -f "$AAR_PATH" "${AAR_PATH}.tmp"
+            curl -fSL --retry 4 --retry-delay 5 --connect-timeout 30 -o "${AAR_PATH}.tmp" "$SHERPA_ONNX_AAR_URL"
+            mv "${AAR_PATH}.tmp" "$AAR_PATH"
+            ACTUAL_SHA="$(sha256sum "$AAR_PATH" | awk '{print $1}')"
+            if [ "$ACTUAL_SHA" != "$SHERPA_ONNX_AAR_SHA256" ]; then
+              echo "::error::AAR SHA-256 mismatch! expected=$SHERPA_ONNX_AAR_SHA256 actual=$ACTUAL_SHA"
+              exit 1
+            fi
+          fi
+          echo "OK: $AAR_PATH verified."
+
+      - name: Prepare environment, debug keystore and Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f local.properties
+          if [ ! -f .env ]; then
+            if [ -f .env.example ]; then cp .env.example .env; else touch .env; fi
+          fi
+
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+          test -s gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          grep -q 'armeabi-v7a' app/build.gradle.kts
+          grep -q 'vits-piper-pt_PT-tugao-medium' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
+          grep -q 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
+          echo "OK: Wrapper, manifest, ARMv7 filters, Tugao and Supertonic 3 verified."
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug \
+            --no-daemon --stacktrace \
+            --no-configuration-cache \
+            -Dorg.gradle.parallel=false \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+
+      - name: Verify APK integrity and ARMv7 native runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, struct, sys, zipfile
+          apk = "app/build/outputs/apk/debug/app-debug.apk"
+          if not os.path.isfile(apk):
+              sys.exit(f"ERROR: APK missing at {apk}")
+          size = os.path.getsize(apk)
+          if size < 5_000_000:
+              sys.exit(f"ERROR: APK too small ({size} bytes)")
+          with zipfile.ZipFile(apk, "r") as z:
+              bad = z.testzip()
+              if bad is not None:
+                  sys.exit(f"ERROR: Corrupt APK entry: {bad}")
+              names = set(z.namelist())
+              if "AndroidManifest.xml" not in names:
+                  sys.exit("ERROR: AndroidManifest.xml missing")
+              if not any(n.startswith("classes") and n.endswith(".dex") for n in names):
+                  sys.exit("ERROR: No DEX files found")
+              req = "lib/armeabi-v7a/libsherpa-onnx-jni.so"
+              if req not in names:
+                  sys.exit(f"ERROR: Missing mandatory {req}")
+              so = z.read(req)
+              if len(so) < 5_000_000 or so[:4] != b"\x7fELF" or so[4] != 1:
+                  sys.exit(f"ERROR: Invalid ELF32 {req}")
+              if struct.unpack_from("<H", so, 18)[0] != 40:
+                  sys.exit(f"ERROR: Wrong machine architecture in {req}")
+              for marker in (b"espeak-ng-data", b"phontab", b"pt_dict", b"supertonic", b"vector_estimator", b"unicode_indexer"):
+                  if marker not in so:
+                      sys.exit(f"ERROR: Missing native marker {marker!r} in {req}")
+              if b"phoneme_codepoints is empty" in so:
+                  sys.exit(f"ERROR: Regression — missing espeak-ng frontend in {req}")
+              print(f"OK: {apk} verified ({size} bytes, armeabi-v7a ELF32 EM_ARM, espeak-ng + supertonic markers present).")
+          PY
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload IA-GG-APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IA-GG-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

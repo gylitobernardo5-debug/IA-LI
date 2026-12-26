@@ -28,14 +28,14 @@ object ScreenNodeParser {
         fun traverse(node: AccessibilityNodeInfo?, depth: Int, inList: Boolean) {
             if (node == null || elements.size >= MAX_NODES || depth > MAX_DEPTH) return
 
-            val className = node.className?.toString().orEmpty()
+            val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
             val shortRole = simplifyRole(className)
             if (shortRole == "Dialog" || className.contains("AlertDialog", ignoreCase = true)) {
                 isDialog = true
             }
 
-            if (node.isScrollable) {
-                val actions = node.actionList
+            if (runCatching { node.isScrollable }.getOrDefault(false)) {
+                val actions = runCatching { node.actionList }.getOrDefault(emptyList())
                 if (actions.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }) {
                     if (isHorizontalContainer(className)) canScrollRight = true else canScrollDown = true
                 }
@@ -48,16 +48,23 @@ object ScreenNodeParser {
             }
 
             val rect = Rect()
-            node.getBoundsInScreen(rect)
+            runCatching { node.getBoundsInScreen(rect) }
 
-            val rawText = node.text?.toString().orEmpty().trim()
-            val rawDesc = node.contentDescription?.toString().orEmpty().trim()
+            val rawText = runCatching { node.text?.toString().orEmpty().trim() }.getOrDefault("")
+            val rawDesc = runCatching { node.contentDescription?.toString().orEmpty().trim() }.getOrDefault("")
             val rawStateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                node.stateDescription?.toString().orEmpty().trim()
+                runCatching { node.stateDescription?.toString().orEmpty().trim() }.getOrDefault("")
             } else {
                 ""
             }
-            val viewId = node.viewIdResourceName.orEmpty()
+            val viewId = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")
+            val isClickable = runCatching { node.isClickable }.getOrDefault(false)
+            val isEditable = runCatching { node.isEditable }.getOrDefault(false)
+            val isScrollable = runCatching { node.isScrollable }.getOrDefault(false)
+            val isCheckable = runCatching { node.isCheckable }.getOrDefault(false)
+            val isSelected = runCatching { node.isSelected }.getOrDefault(false)
+            val isVisible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+            val isPassword = runCatching { node.isPassword }.getOrDefault(false)
             val isVideoClass = className.contains("VideoView", ignoreCase = true) ||
                 className.contains("PlayerView", ignoreCase = true) ||
                 className.contains("ExoPlayer", ignoreCase = true) ||
@@ -66,11 +73,11 @@ object ScreenNodeParser {
             val isRelevant = rawText.isNotEmpty() ||
                 rawDesc.isNotEmpty() ||
                 rawStateDesc.isNotEmpty() ||
-                node.isClickable ||
-                node.isEditable ||
-                node.isScrollable ||
-                node.isCheckable ||
-                node.isSelected ||
+                isClickable ||
+                isEditable ||
+                isScrollable ||
+                isCheckable ||
+                isSelected ||
                 shortRole == "Tab" ||
                 isVideoClass
 
@@ -79,35 +86,36 @@ object ScreenNodeParser {
                 className.contains("ListView", ignoreCase = true) ||
                 className.contains("ScrollView", ignoreCase = true)
 
-            if (isRelevant && node.isVisibleToUser) {
+            if (isRelevant && isVisible) {
                 val nextId = elements.size + 1
                 elements.add(
                     ScreenElement(
                         id = nextId,
-                        text = if (node.isPassword) "" else rawText,
-                        contentDescription = if (node.isPassword) "" else rawDesc,
+                        text = if (isPassword) "" else rawText,
+                        contentDescription = if (isPassword) "" else rawDesc,
                         viewId = viewId,
                         role = shortRole,
-                        isClickable = node.isClickable,
-                        isLongClickable = node.isLongClickable,
-                        isEditable = node.isEditable,
-                        isScrollable = node.isScrollable,
-                        isCheckable = node.isCheckable,
-                        isChecked = node.isChecked,
-                        isSelected = node.isSelected,
-                        isEnabled = node.isEnabled,
-                        isPassword = node.isPassword,
-                        isListItem = inList && node.isClickable,
+                        isClickable = isClickable,
+                        isLongClickable = runCatching { node.isLongClickable }.getOrDefault(false),
+                        isEditable = isEditable,
+                        isScrollable = isScrollable,
+                        isCheckable = isCheckable,
+                        isChecked = runCatching { node.isChecked }.getOrDefault(false),
+                        isSelected = isSelected,
+                        isEnabled = runCatching { node.isEnabled }.getOrDefault(true),
+                        isPassword = isPassword,
+                        isListItem = inList && isClickable,
                         depth = depth,
                         bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom),
-                        stateDescription = if (node.isPassword) "" else rawStateDesc
+                        stateDescription = if (isPassword) "" else rawStateDesc
                     )
                 )
             }
 
-            val count = node.childCount
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
             for (i in 0 until count) {
-                val child = node.getChild(i)
+                if (elements.size >= MAX_NODES) break
+                val child = runCatching { node.getChild(i) }.getOrNull()
                 traverse(child, depth + 1, childIsList)
             }
         }

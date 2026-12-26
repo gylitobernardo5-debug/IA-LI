@@ -633,10 +633,27 @@ class FloatingOverlayService : Service() {
     }
 
     private fun clampCoordinates(x: Int, y: Int): Pair<Int, Int> {
-        val metrics = resources.displayMetrics
-        val maxX = (metrics.widthPixels - dp(104)).coerceAtLeast(0)
-        val maxY = (metrics.heightPixels - dp(136)).coerceAtLeast(0)
-        return x.coerceIn(0, maxX) to y.coerceIn(dp(24), maxY)
+        val (screenW, screenH, topInset, bottomInset) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = windowManager
+            if (wm != null) {
+                val bounds = wm.currentWindowMetrics.bounds
+                val insets = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+                )
+                intArrayOf(bounds.width(), bounds.height(), insets.top, insets.bottom)
+            } else {
+                val m = resources.displayMetrics
+                intArrayOf(m.widthPixels, m.heightPixels, dp(24), dp(24))
+            }
+        } else {
+            val m = resources.displayMetrics
+            intArrayOf(m.widthPixels, m.heightPixels, dp(24), dp(24))
+        }
+        val viewW = containerView?.width?.takeIf { it > 0 } ?: dp(112)
+        val viewH = containerView?.height?.takeIf { it > 0 } ?: dp(148)
+        val maxX = (screenW - viewW).coerceAtLeast(0)
+        val maxY = (screenH - viewH - bottomInset).coerceAtLeast(topInset)
+        return x.coerceIn(0, maxX) to y.coerceIn(topInset, maxY)
     }
 
     private fun roundedRect(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable {

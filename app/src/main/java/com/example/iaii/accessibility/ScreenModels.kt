@@ -118,7 +118,9 @@ data class ScreenElement(
             "instalar", "install", "obter", "get", "baixar", "transferir"
         )
         private val installExcludeKeywords = listOf(
-            "desinstalar", "uninstall", "cancelar", "cancel", "abrir", "open", "atualizar", "update"
+            "desinstalar", "uninstall", "cancelar", "cancel", "abrir", "open", "atualizar", "update",
+            "a instalar", "installing", "instalado", "installed", "pendente", "pending",
+            "indisponivel", "unavailable", "incompativel", "incompatible"
         )
         private val videoKeywords = listOf(
             "exoplayer", "playerview", "videoview", "reels", "shorts", "tiktok",

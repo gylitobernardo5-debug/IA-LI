@@ -11,11 +11,17 @@ import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 sealed interface CaptureScreenshotOutcome {
@@ -34,11 +40,17 @@ class IaIiAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastContentParseMs: Long = 0L
 
+    private var serviceScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val snapshotRefreshInFlight = AtomicBoolean(false)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceScope.cancel()
+        serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        snapshotRefreshInFlight.set(false)
         instance = this
         _isConnected.value = true
-        captureCurrentSnapshot()
+        scheduleSnapshotRefresh()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -49,14 +61,14 @@ class IaIiAccessibilityService : AccessibilityService() {
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastContentParseMs = now
-                captureCurrentSnapshot()
+                scheduleSnapshotRefresh()
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 // Evita saturar a thread principal (20-60 eventos/s) no Itel A50 / ARMv7.
                 if (now - lastContentParseMs >= CONTENT_EVENT_THROTTLE_MS) {
                     lastContentParseMs = now
-                    captureCurrentSnapshot()
+                    scheduleSnapshotRefresh()
                 }
             }
         }
@@ -67,17 +79,30 @@ class IaIiAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         _isConnected.value = false
+        serviceScope.cancel()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         instance = null
         _isConnected.value = false
+        serviceScope.cancel()
         super.onDestroy()
     }
 
+    private fun scheduleSnapshotRefresh() {
+        if (!snapshotRefreshInFlight.compareAndSet(false, true)) return
+        serviceScope.launch {
+            try {
+                captureCurrentSnapshot()
+            } finally {
+                snapshotRefreshInFlight.set(false)
+            }
+        }
+    }
+
     fun captureCurrentSnapshot(): ScreenSnapshot? {
-        val root = rootInActiveWindow ?: return null
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
         val snapshot = ScreenNodeParser.parse(root)
         if (snapshot != null) {
             val prev = _currentSnapshot.value
@@ -107,46 +132,48 @@ class IaIiAccessibilityService : AccessibilityService() {
                     mainExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(result: ScreenshotResult) {
-                            val hwBuffer = result.hardwareBuffer
-                            var rawBmp: Bitmap? = null
-                            var softBmp: Bitmap? = null
-                            var scaledBmp: Bitmap? = null
-                            try {
-                                rawBmp = Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
-                                softBmp = rawBmp?.copy(Bitmap.Config.ARGB_8888, false)
-                                if (softBmp == null) {
-                                    if (cont.isActive) {
-                                        cont.resume(CaptureScreenshotOutcome.Error("Não consegui converter a captura do ecrã em memória."))
+                            serviceScope.launch {
+                                val hwBuffer = result.hardwareBuffer
+                                var rawBmp: Bitmap? = null
+                                var softBmp: Bitmap? = null
+                                var scaledBmp: Bitmap? = null
+                                try {
+                                    rawBmp = Bitmap.wrapHardwareBuffer(hwBuffer, result.colorSpace)
+                                    softBmp = rawBmp?.copy(Bitmap.Config.ARGB_8888, false)
+                                    if (softBmp == null) {
+                                        if (cont.isActive) {
+                                            cont.resume(CaptureScreenshotOutcome.Error("Não consegui converter a captura do ecrã em memória."))
+                                        }
+                                        return@launch
                                     }
-                                    return
+                                    val targetBmp = if (softBmp.width > maxWidthPx && softBmp.width > 0) {
+                                        val ratio = maxWidthPx.toFloat() / softBmp.width.toFloat()
+                                        val targetH = (softBmp.height * ratio).toInt().coerceAtLeast(1)
+                                        scaledBmp = Bitmap.createScaledBitmap(softBmp, maxWidthPx, targetH, true)
+                                        scaledBmp
+                                    } else {
+                                        softBmp
+                                    }
+                                    val out = ByteArrayOutputStream()
+                                    targetBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 90), out)
+                                    val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                    if (cont.isActive) {
+                                        cont.resume(CaptureScreenshotOutcome.Success(encoded, targetBmp.width, targetBmp.height))
+                                    }
+                                } catch (e: OutOfMemoryError) {
+                                    if (cont.isActive) {
+                                        cont.resume(CaptureScreenshotOutcome.Error("Memória insuficiente para ler a imagem do ecrã."))
+                                    }
+                                } catch (e: Exception) {
+                                    if (cont.isActive) {
+                                        cont.resume(CaptureScreenshotOutcome.Error("Falha ao processar a captura: ${e.localizedMessage ?: "erro interno"}"))
+                                    }
+                                } finally {
+                                    scaledBmp?.takeIf { it !== softBmp }?.recycle()
+                                    softBmp?.recycle()
+                                    rawBmp?.recycle()
+                                    runCatching { hwBuffer.close() }
                                 }
-                                val targetBmp = if (softBmp.width > maxWidthPx && softBmp.width > 0) {
-                                    val ratio = maxWidthPx.toFloat() / softBmp.width.toFloat()
-                                    val targetH = (softBmp.height * ratio).toInt().coerceAtLeast(1)
-                                    scaledBmp = Bitmap.createScaledBitmap(softBmp, maxWidthPx, targetH, true)
-                                    scaledBmp
-                                } else {
-                                    softBmp
-                                }
-                                val out = ByteArrayOutputStream()
-                                targetBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 90), out)
-                                val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                                if (cont.isActive) {
-                                    cont.resume(CaptureScreenshotOutcome.Success(encoded, targetBmp.width, targetBmp.height))
-                                }
-                            } catch (e: OutOfMemoryError) {
-                                if (cont.isActive) {
-                                    cont.resume(CaptureScreenshotOutcome.Error("Memória insuficiente para ler a imagem do ecrã."))
-                                }
-                            } catch (e: Exception) {
-                                if (cont.isActive) {
-                                    cont.resume(CaptureScreenshotOutcome.Error("Falha ao processar a captura: ${e.localizedMessage ?: "erro interno"}"))
-                                }
-                            } finally {
-                                scaledBmp?.takeIf { it !== softBmp }?.recycle()
-                                softBmp?.recycle()
-                                rawBmp?.recycle()
-                                hwBuffer.close()
                             }
                         }
 
@@ -213,6 +240,24 @@ class IaIiAccessibilityService : AccessibilityService() {
      * Procura ícones ou campos de pesquisa (incluindo lupa sem texto) e clica no primeiro válido.
      */
     suspend fun findAndClickSearch(): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (root != null) {
+            val liveSearch = findLiveSearchNode(root)
+            if (liveSearch != null) {
+                val (labelNode, clickableOwner) = liveSearch
+                if (runCatching { clickableOwner.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+                val r = android.graphics.Rect()
+                runCatching { clickableOwner.getBoundsInScreen(r) }
+                if (r.width() > 0 && r.height() > 0) {
+                    if (clickElementBounds(ScreenBounds(r.left, r.top, r.right, r.bottom))) return true
+                }
+                if (runCatching { labelNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+            }
+        }
         val snapshot = captureCurrentSnapshot() ?: return false
         val editableSearch = snapshot.elements.firstOrNull { it.isEditable && it.isSearchControl }
         if (editableSearch != null) {
@@ -225,6 +270,39 @@ class IaIiAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun findLiveSearchNode(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? {
+        val searchTokens = listOf("pesquisar", "pesquisa", "search", "procurar", "buscar")
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var fallbackMatch: Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? = null
+        while (queue.isNotEmpty() && visited < MAX_SEARCH_NODES) {
+            val node = queue.removeFirst()
+            visited++
+            val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+            val enabled = runCatching { node.isEnabled }.getOrDefault(false)
+            if (visible && enabled) {
+                val t = ScreenElement.normalizeToken(runCatching { node.text?.toString().orEmpty() }.getOrDefault(""))
+                val d = ScreenElement.normalizeToken(runCatching { node.contentDescription?.toString().orEmpty() }.getOrDefault(""))
+                val vid = ScreenElement.normalizeToken(runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault(""))
+                val isSearchMatch = searchTokens.any { tok -> t.contains(tok) || d.contains(tok) || vid.contains(tok) }
+                if (isSearchMatch) {
+                    val owner = findClickableEnabledAncestor(node)
+                    if (owner != null) {
+                        val isEditable = runCatching { node.isEditable }.getOrDefault(false)
+                        if (isEditable) return node to owner
+                        if (fallbackMatch == null) fallbackMatch = node to owner
+                    }
+                }
+            }
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
+            }
+        }
+        return fallbackMatch
+    }
+
     /**
      * Devolve botões de gosto/like visíveis e indica se já estão ativos.
      */
@@ -234,11 +312,116 @@ class IaIiAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Procura o botão "Instalar" / "Install" / "Obter" na página da aplicação.
+     * Procura o botão "Instalar" / "Install" / "Obter" directamente na árvore viva de acessibilidade.
+     * Suporta layouts modernos da Play Store onde o texto está num filho não-clicável dentro de um botão clicável.
      */
     fun findInstallButton(): ScreenElement? {
+        val root = rootInActiveWindow
+        if (root != null) {
+            val found = findLiveInstallButtonNode(root)
+            if (found != null) {
+                val rect = android.graphics.Rect()
+                found.second.getBoundsInScreen(rect)
+                val label = found.first.text?.toString().orEmpty()
+                    .ifBlank { found.first.contentDescription?.toString().orEmpty() }
+                    .ifBlank { "Instalar" }
+                if (rect.width() > 0 && rect.height() > 0) {
+                    return ScreenElement(
+                        id = 0,
+                        text = label,
+                        contentDescription = found.first.contentDescription?.toString().orEmpty(),
+                        viewId = found.second.viewIdResourceName.orEmpty(),
+                        role = "Botão",
+                        isClickable = true,
+                        isLongClickable = found.second.isLongClickable,
+                        isEditable = false,
+                        isScrollable = false,
+                        isCheckable = found.second.isCheckable,
+                        isChecked = found.second.isChecked,
+                        isSelected = found.second.isSelected,
+                        isEnabled = found.second.isEnabled,
+                        isPassword = found.second.isPassword,
+                        isListItem = false,
+                        depth = 0,
+                        bounds = ScreenBounds(rect.left, rect.top, rect.right, rect.bottom)
+                    )
+                }
+            }
+        }
         val snapshot = captureCurrentSnapshot() ?: return null
-        return snapshot.elements.firstOrNull { it.isInstallButton }
+        return snapshot.elements.firstOrNull { it.isInstallButton && it.bounds.width > 0 && it.bounds.height > 0 }
+    }
+
+    private fun findLiveInstallButtonNode(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? {
+        val exactTargets = setOf("instalar", "install", "obter", "get")
+        val excluded = listOf(
+            "desinstalar", "uninstall", "cancelar", "cancel", "abrir", "open",
+            "atualizar", "update", "a instalar", "installing", "instalado", "installed",
+            "pendente", "pending", "indisponivel", "incompativel", "como instalar"
+        )
+        var exactMatch: Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? = null
+        var prefixMatch: Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? = null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_SEARCH_NODES) {
+            val node = queue.removeFirst()
+            visited++
+            val isVisible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+            val isEnabled = runCatching { node.isEnabled }.getOrDefault(false)
+            if (isVisible && isEnabled) {
+                val t = ScreenElement.normalizeToken(runCatching { node.text?.toString().orEmpty() }.getOrDefault(""))
+                val d = ScreenElement.normalizeToken(runCatching { node.contentDescription?.toString().orEmpty() }.getOrDefault(""))
+                val s = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ScreenElement.normalizeToken(runCatching { node.stateDescription?.toString().orEmpty() }.getOrDefault(""))
+                } else {
+                    ""
+                }
+                val raw = t.ifBlank { d }
+                if (raw.isNotBlank() && excluded.none { raw.contains(it) || t.contains(it) || d.contains(it) || s.contains(it) }) {
+                    val clickableOwner = findClickableEnabledAncestor(node)
+                    if (clickableOwner != null) {
+                        val isExact = t in exactTargets || d in exactTargets
+                        val isPrefix = exactTargets.any { raw.startsWith("$it ") || t.startsWith("$it ") || d.startsWith("$it ") }
+                        if (isExact) {
+                            val r = android.graphics.Rect()
+                            runCatching { clickableOwner.getBoundsInScreen(r) }
+                            if (r.width() > 0 && r.height() > 0) {
+                                exactMatch = node to clickableOwner
+                                break
+                            }
+                        } else if (isPrefix && prefixMatch == null) {
+                            val r = android.graphics.Rect()
+                            runCatching { clickableOwner.getBoundsInScreen(r) }
+                            if (r.width() > 0 && r.height() > 0) {
+                                prefixMatch = node to clickableOwner
+                            }
+                        }
+                    }
+                }
+            }
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
+            }
+        }
+        return exactMatch ?: prefixMatch
+    }
+
+    private fun findClickableEnabledAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cursor: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cursor != null && depth < 7) {
+            val clickable = runCatching { cursor.isClickable }.getOrDefault(false)
+            val enabled = runCatching { cursor.isEnabled }.getOrDefault(false)
+            val visible = runCatching { cursor.isVisibleToUser }.getOrDefault(false)
+            if (clickable && enabled && visible) {
+                return cursor
+            }
+            cursor = runCatching { cursor.parent }.getOrNull()
+            depth++
+        }
+        return null
     }
 
     /**
@@ -367,43 +550,57 @@ class IaIiAccessibilityService : AccessibilityService() {
     }
 
     private fun findMatchingNode(root: AccessibilityNodeInfo, targetLower: String): AccessibilityNodeInfo? {
-        var partialMatch: AccessibilityNodeInfo? = null
+        var exactNonClickable: AccessibilityNodeInfo? = null
+        var partialClickable: AccessibilityNodeInfo? = null
+        var partialAny: AccessibilityNodeInfo? = null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
-        while (queue.isNotEmpty()) {
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_SEARCH_NODES) {
             val node = queue.removeFirst()
-            val text = ScreenElement.normalizeToken(node.text?.toString().orEmpty())
-            val desc = ScreenElement.normalizeToken(node.contentDescription?.toString().orEmpty())
-            val viewId = ScreenElement.normalizeToken(node.viewIdResourceName.orEmpty())
-            if (text == targetLower || desc == targetLower) {
-                return node
+            visited++
+            if (!runCatching { node.isVisibleToUser }.getOrDefault(false)) continue
+            val text = ScreenElement.normalizeToken(runCatching { node.text?.toString().orEmpty() }.getOrDefault(""))
+            val desc = ScreenElement.normalizeToken(runCatching { node.contentDescription?.toString().orEmpty() }.getOrDefault(""))
+            val viewId = ScreenElement.normalizeToken(runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault(""))
+            val isExact = text == targetLower || desc == targetLower
+            if (isExact) {
+                if (runCatching { node.isEnabled }.getOrDefault(false) && findClickableEnabledAncestor(node) != null) {
+                    return node
+                }
+                if (exactNonClickable == null) exactNonClickable = node
+            } else if (text.contains(targetLower) || desc.contains(targetLower) || viewId.endsWith(targetLower)) {
+                if (partialClickable == null && runCatching { node.isEnabled }.getOrDefault(false) && findClickableEnabledAncestor(node) != null) {
+                    partialClickable = node
+                } else if (partialAny == null) {
+                    partialAny = node
+                }
             }
-            if (partialMatch == null &&
-                (text.contains(targetLower) || desc.contains(targetLower) || viewId.endsWith(targetLower))
-            ) {
-                partialMatch = node
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
             }
         }
-        return partialMatch
+        return exactNonClickable ?: partialClickable ?: partialAny
     }
 
     private fun findFocusedEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) return focused
+        val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        if (focused != null && runCatching { focused.isEditable }.getOrDefault(false)) return focused
         return null
     }
 
     private fun findFirstEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
-        while (queue.isNotEmpty()) {
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_SEARCH_NODES) {
             val node = queue.removeFirst()
-            if (node.isEditable && node.isVisibleToUser) return node
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
+            visited++
+            if (runCatching { node.isEditable && node.isVisibleToUser }.getOrDefault(false)) return node
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
             }
         }
         return null
@@ -412,11 +609,14 @@ class IaIiAccessibilityService : AccessibilityService() {
     private fun findScrollableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
-        while (queue.isNotEmpty()) {
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_SEARCH_NODES) {
             val node = queue.removeFirst()
-            if (node.isScrollable && node.isVisibleToUser) return node
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
+            visited++
+            if (runCatching { node.isScrollable && node.isVisibleToUser }.getOrDefault(false)) return node
+            val count = runCatching { node.childCount }.getOrDefault(0).coerceAtLeast(0)
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it) }
             }
         }
         return null
@@ -424,6 +624,7 @@ class IaIiAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val CONTENT_EVENT_THROTTLE_MS = 250L
+        private const val MAX_SEARCH_NODES = 320
 
         @Volatile
         var instance: IaIiAccessibilityService? = null

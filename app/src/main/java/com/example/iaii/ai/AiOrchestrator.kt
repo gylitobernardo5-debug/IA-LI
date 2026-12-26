@@ -31,7 +31,8 @@ interface AiRepository {
         stepIndex: Int = 1,
         maxSteps: Int = 8,
         previousStepOutcomes: List<String> = emptyList(),
-        taskStateSummary: String = ""
+        taskStateSummary: String = "",
+        onReplyChunk: ((String) -> Unit)? = null
     ): AiPlanOutcome
 
     suspend fun testEngine(engineId: String): EngineTestResult
@@ -98,7 +99,8 @@ class AiOrchestrator(
         stepIndex: Int,
         maxSteps: Int,
         previousStepOutcomes: List<String>,
-        taskStateSummary: String
+        taskStateSummary: String,
+        onReplyChunk: ((String) -> Unit)?
     ): AiPlanOutcome {
         engineRegistry.ensureDefaultsSeeded()
         val settings = preferencesRepository.settings.value
@@ -155,7 +157,11 @@ class AiOrchestrator(
                 continue
             }
 
-            var result = provider.complete(config, apiKey, systemPrompt, userPrompt)
+            var result = if (provider is com.example.iaii.engines.GeminiDirectEngine && onReplyChunk != null) {
+                provider.completeStreaming(config, apiKey, systemPrompt, userPrompt, onReplyChunk)
+            } else {
+                provider.complete(config, apiKey, systemPrompt, userPrompt)
+            }
             // Retry único apenas para falha transitória de rede/timeout (nunca para quota ou chave inválida)
             if (result is EngineCompletionResult.Failure &&
                 result.healthStatus == ModelHealthStatus.UNAVAILABLE &&
