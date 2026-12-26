@@ -35,7 +35,8 @@ data class WorkflowOutcome(
 class SmartWorkflows(
     private val appDiscoveryManager: AppDiscoveryManager,
     private val serviceProvider: () -> IaIiAccessibilityService? = { IaIiAccessibilityService.instance },
-    private val failureMemoryManager: FailureMemoryManager? = null
+    private val failureMemoryManager: FailureMemoryManager? = null,
+    private val navigationMemoryManager: NavigationMemoryManager? = null
 ) {
 
     // -------------------------------------------------------------------------
@@ -53,6 +54,19 @@ class SmartWorkflows(
         val cleanName = appName.trim()
         if (cleanName.isEmpty()) {
             return WorkflowOutcome(false, "Indica o nome da aplicação que queres procurar na Play Store.")
+        }
+
+        // Verifica antes de abrir a Play Store se a app já está instalada localmente.
+        val installedApps = appDiscoveryManager.getAllApps()
+        when (val existing = AppFuzzyMatcher.resolve(cleanName, installedApps)) {
+            is AppMatchResult.Exact -> {
+                if (appDiscoveryManager.isPackageInstalled(existing.app.packageName)) {
+                    val alreadyMsg = "A aplicação \"${existing.app.label}\" já está instalada neste dispositivo. Queres que eu a abra em vez de reinstalar?"
+                    onStatus(alreadyMsg)
+                    return WorkflowOutcome(success = true, message = alreadyMsg, details = existing.app.packageName)
+                }
+            }
+            else -> Unit
         }
 
         val service = serviceProvider()
@@ -395,6 +409,15 @@ class SmartWorkflows(
             val elapsedMs = nowMs - monitorStartMs
 
             if (verifiedStatus == InstallStatus.INSTALLED) {
+                runCatching { appDiscoveryManager.refreshIndex() }
+                navigationMemoryManager?.recordSuccess(
+                    appPackage = PLAY_STORE_PACKAGE,
+                    appLabel = "Play Store",
+                    intentKey = "install:$cleanName",
+                    screenStage = "verified_installed",
+                    workingSelector = installLabel,
+                    strategyUsed = "accessibility_playstore"
+                )
                 break
             }
 
@@ -715,10 +738,26 @@ class SmartWorkflows(
             return WorkflowOutcome(false, "Indica o nome da aplicação que queres desinstalar.")
         }
         val allApps = appDiscoveryManager.getAllApps()
+        when (val match = AppFuzzyMatcher.resolve(cleanName, allApps)) {
+            is AppMatchResult.Ambiguous -> {
+                val names = match.candidates.take(4).joinToString(", ") { it.label }
+                return WorkflowOutcome(
+                    false,
+                    "Encontrei várias aplicações parecidas: $names. Diz o nome exato da aplicação que queres desinstalar."
+                )
+            }
+            else -> Unit
+        }
         val resolvedPkg = resolvePackageName(cleanName, allApps)
             ?: return WorkflowOutcome(false, "Não encontrei a aplicação \"$cleanName\" instalada neste dispositivo.")
 
         val displayLabel = allApps.firstOrNull { it.packageName == resolvedPkg }?.label ?: cleanName
+        if (appDiscoveryManager.isSystemApp(resolvedPkg)) {
+            return WorkflowOutcome(
+                false,
+                "Por segurança, não posso desinstalar \"$displayLabel\" porque é uma aplicação do sistema ou crítica do Android."
+            )
+        }
         awaitIfPaused(isPausedProvider, onStatus)
         stateMachine?.transition(TaskState.OPENING_APP, "A abrir Definições de $displayLabel")
         onStatus("A abrir as Definições de \"$displayLabel\"...")

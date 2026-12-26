@@ -87,6 +87,23 @@ data class FailureMemoryEntity(
     val lastAttemptMs: Long
 )
 
+@Entity(tableName = "navigation_memory")
+data class NavigationMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val appPackage: String,
+    val appLabel: String,
+    val intentKey: String,
+    val screenStage: String,
+    val workingSelector: String,
+    val strategyUsed: String,
+    val errorNote: String,
+    val recoveryStrategy: String,
+    val interfaceChanged: Boolean = false,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val lastUpdatedMs: Long
+)
+
 @Dao
 interface AppIndexDao {
     @Query("SELECT * FROM app_index ORDER BY label COLLATE NOCASE ASC")
@@ -189,6 +206,24 @@ interface FailureMemoryDao {
     suspend fun clear()
 }
 
+@Dao
+interface NavigationMemoryDao {
+    @Query("SELECT * FROM navigation_memory ORDER BY lastUpdatedMs DESC LIMIT 100")
+    fun observeRecent(): Flow<List<NavigationMemoryEntity>>
+
+    @Query("SELECT * FROM navigation_memory WHERE appPackage = :appPackage ORDER BY (successCount - failureCount) DESC, lastUpdatedMs DESC LIMIT 20")
+    suspend fun getForApp(appPackage: String): List<NavigationMemoryEntity>
+
+    @Query("SELECT * FROM navigation_memory WHERE appPackage = :appPackage AND intentKey = :intentKey AND screenStage = :screenStage LIMIT 1")
+    suspend fun findEntry(appPackage: String, intentKey: String, screenStage: String): NavigationMemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: NavigationMemoryEntity)
+
+    @Query("DELETE FROM navigation_memory")
+    suspend fun clear()
+}
+
 @Database(
     entities = [
         AppIndexEntity::class,
@@ -196,9 +231,10 @@ interface FailureMemoryDao {
         EngineConfigEntity::class,
         ModelCatalogEntity::class,
         ErrorLogEntity::class,
-        FailureMemoryEntity::class
+        FailureMemoryEntity::class,
+        NavigationMemoryEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class IaIiDatabase : RoomDatabase() {
@@ -208,6 +244,7 @@ abstract class IaIiDatabase : RoomDatabase() {
     abstract fun modelCatalogDao(): ModelCatalogDao
     abstract fun errorLogDao(): ErrorLogDao
     abstract fun failureMemoryDao(): FailureMemoryDao
+    abstract fun navigationMemoryDao(): NavigationMemoryDao
 
     companion object {
         val MIGRATION_2_3 = object : Migration(2, 3) {
@@ -232,6 +269,30 @@ abstract class IaIiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `navigation_memory` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `appPackage` TEXT NOT NULL,
+                        `appLabel` TEXT NOT NULL,
+                        `intentKey` TEXT NOT NULL,
+                        `screenStage` TEXT NOT NULL,
+                        `workingSelector` TEXT NOT NULL,
+                        `strategyUsed` TEXT NOT NULL,
+                        `errorNote` TEXT NOT NULL,
+                        `recoveryStrategy` TEXT NOT NULL,
+                        `interfaceChanged` INTEGER NOT NULL,
+                        `successCount` INTEGER NOT NULL,
+                        `failureCount` INTEGER NOT NULL,
+                        `lastUpdatedMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: IaIiDatabase? = null
 
@@ -242,7 +303,7 @@ abstract class IaIiDatabase : RoomDatabase() {
                     IaIiDatabase::class.java,
                     "iaii_database"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = false)
                     .build()
                     .also { instance = it }

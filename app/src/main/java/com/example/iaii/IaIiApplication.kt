@@ -15,6 +15,7 @@ import com.example.iaii.execution.CommandQueue
 import com.example.iaii.execution.ExecutionCoordinator
 import com.example.iaii.execution.FailureMemoryManager
 import com.example.iaii.media.MusicControlManager
+import com.example.iaii.navigation.NavigationMemoryManager
 import com.example.iaii.storage.IaIiDatabase
 import com.example.iaii.storage.PreferencesRepository
 import com.example.iaii.storage.SecureKeyRepository
@@ -44,6 +45,7 @@ class AppContainer(context: Context) {
     val diagnosticsManager = DiagnosticsManager(appContext)
     val commandQueue = CommandQueue()
     val failureMemoryManager = FailureMemoryManager(database.failureMemoryDao())
+    val navigationMemoryManager = NavigationMemoryManager(database.navigationMemoryDao())
     val musicControlManager = MusicControlManager(appContext)
     val audioInputManager = AudioInputManager(appContext)
     val piperSherpaEngine = PiperSherpaEngine(appContext)
@@ -113,7 +115,8 @@ class AppContainer(context: Context) {
             }
         },
         failureMemoryManager = failureMemoryManager,
-        musicControlManager = musicControlManager
+        musicControlManager = musicControlManager,
+        navigationMemoryManager = navigationMemoryManager
     )
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)

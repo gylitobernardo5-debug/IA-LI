@@ -87,6 +87,16 @@ object ActionValidator {
                     return ActionValidationResult.Rejected("wait excede o limite permitido de 10 segundos.")
                 }
             }
+            ActionType.SYSTEM_SETTING_TOGGLE -> {
+                if (action.target.isBlank()) {
+                    return ActionValidationResult.Rejected("system_setting_toggle requer a definição (ex.: bluetooth, wifi).")
+                }
+            }
+            ActionType.SEARCH_LOCAL_FILES -> {
+                if (action.target.isBlank()) {
+                    return ActionValidationResult.Rejected("search_local_files requer o tipo ou nome do ficheiro (ex.: pdf).")
+                }
+            }
             ActionType.BACK, ActionType.HOME, ActionType.READ_SCREEN,
             ActionType.LIKE_VISIBLE_POSTS, ActionType.STOP_LOOP,
             ActionType.PLAY_MUSIC_LOCAL, ActionType.MEDIA_CONTROL,

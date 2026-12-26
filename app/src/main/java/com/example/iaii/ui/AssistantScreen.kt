@@ -54,6 +54,8 @@ import com.example.R
 import com.example.iaii.execution.AssistantSnapshotUi
 import com.example.iaii.execution.AssistantState
 import com.example.iaii.execution.ChoiceOption
+import com.example.iaii.execution.MissionPriority
+import com.example.iaii.execution.MissionState
 import com.example.iaii.storage.CommandLogEntity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +85,7 @@ fun AssistantScreen(
     onPauseTask: () -> Unit = {},
     onResumeTask: () -> Unit = {},
     onOpenVoiceMotor: () -> Unit = {},
+    onCancelMission: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var typedCommand by remember { mutableStateOf("") }
@@ -505,6 +508,96 @@ fun AssistantScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (uiState.missions.isNotEmpty()) {
+            val activeAndQueued = uiState.missions.filter { !it.state.isTerminal }
+            val recentMissions = (activeAndQueued + uiState.missions.filter { it.state.isTerminal }.takeLast(3)).distinctBy { it.id }
+            if (recentMissions.isNotEmpty()) {
+                item {
+                    SectionCard(modifier = Modifier.testTag("mission_queue_card")) {
+                        SectionHeader(
+                            title = "Fila de Missões",
+                            subtitle = "${activeAndQueued.size} ativa(s)/em espera"
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            recentMissions.forEach { mission ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("mission_item_${mission.id}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = mission.state.labelPt,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = when (mission.state) {
+                                                        MissionState.COMPLETED -> MaterialTheme.colorScheme.primary
+                                                        MissionState.FAILED, MissionState.CANCELLED -> MaterialTheme.colorScheme.error
+                                                        MissionState.WAITING_SYSTEM_CONFIRMATION, MissionState.RECOVERING -> MaterialTheme.colorScheme.tertiary
+                                                        else -> MaterialTheme.colorScheme.secondary
+                                                    }
+                                                )
+                                                if (mission.priority == MissionPriority.URGENT) {
+                                                    Text(
+                                                        text = "URGENTE",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = mission.summary.ifBlank { mission.commandText },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (mission.currentStep.isNotBlank() && mission.currentStep != mission.state.labelPt) {
+                                                Text(
+                                                    text = mission.currentStep,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (!mission.state.isTerminal) {
+                                            OutlinedButton(
+                                                onClick = { onCancelMission(mission.id) },
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .padding(start = 6.dp)
+                                                    .testTag("cancel_mission_${mission.id}"),
+                                                shape = RoundedCornerShape(8.dp),
+                                                colors = ButtonDefaults.outlinedButtonColors(
+                                                    contentColor = MaterialTheme.colorScheme.error
+                                                )
+                                            ) {
+                                                Text("Cancelar")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

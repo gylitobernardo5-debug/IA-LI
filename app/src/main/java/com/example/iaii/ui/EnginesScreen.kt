@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.iaii.BatchModelTestProgress
+import com.example.iaii.ai.AiAttemptRecord
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.ModelCatalogItem
 import com.example.iaii.engines.ModelHealthStatus
@@ -69,6 +70,7 @@ fun EnginesScreen(
     onAddCustomEngine: (String, String, String, String) -> Unit,
     onDeleteCustomEngine: (String) -> Unit,
     onDismissFeedback: () -> Unit,
+    attemptHistory: List<AiAttemptRecord> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     var showAddForm by remember { mutableStateOf(false) }
@@ -253,6 +255,46 @@ fun EnginesScreen(
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Text("Guardar motor")
+                    }
+                }
+            }
+        }
+
+        if (attemptHistory.isNotEmpty()) {
+            item {
+                SectionCard(modifier = Modifier.testTag("ai_attempt_history_card")) {
+                    SectionHeader(
+                        title = "Histórico técnico de modelos",
+                        subtitle = "${attemptHistory.size} tentativa(s) recente(s) · sem chaves"
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        attemptHistory.take(10).forEach { rec ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${rec.engineName} · ${rec.modelId.substringAfterLast('/')}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val fb = if (rec.fallbackUsed) " · fallback" else ""
+                                    val err = if (rec.errorSummary.isNotBlank()) " · ${rec.errorSummary.take(60)}" else ""
+                                    Text(
+                                        text = "${rec.status} (${rec.latencyMs}ms)$fb$err",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (rec.status.equals("OK", ignoreCase = true) || rec.status.contains("Sucesso", ignoreCase = true)) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        }
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
                     }
                 }
             }

@@ -13,6 +13,7 @@ import com.example.iaii.navigation.ChoiceResolution
 import com.example.iaii.navigation.ConversationContext
 import com.example.iaii.navigation.IntentUnderstanding
 import com.example.iaii.navigation.NavigationDecision
+import com.example.iaii.navigation.NavigationMemoryManager
 import com.example.iaii.navigation.ResolvedIntent
 import com.example.iaii.navigation.SmartNavigator
 import com.example.iaii.navigation.SmartWorkflows
@@ -48,7 +49,9 @@ data class AssistantSnapshotUi(
     val isContinuousLoopActive: Boolean = false,
     val isSpeaking: Boolean = false,
     val taskState: TaskState? = null,
-    val activeTaskSummary: String = ""
+    val activeTaskSummary: String = "",
+    val missions: List<MissionRecord> = emptyList(),
+    val activeMissionState: MissionState? = null
 )
 
 /**
@@ -70,12 +73,18 @@ class ExecutionCoordinator(
     private val onStopListeningRequested: (() -> Unit)? = null,
     private val visionFallbackReader: (suspend () -> String?)? = null,
     private val failureMemoryManager: FailureMemoryManager? = null,
-    private val musicControlManager: MusicControlManager? = null
+    private val musicControlManager: MusicControlManager? = null,
+    private val navigationMemoryManager: NavigationMemoryManager? = null,
+    val autonomousDeviceAgent: AutonomousDeviceAgent = AutonomousDeviceAgent(
+        appDiscoveryManager = appDiscoveryManager,
+        navigationMemoryManager = navigationMemoryManager
+    )
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val smartWorkflows = SmartWorkflows(
         appDiscoveryManager = appDiscoveryManager,
-        failureMemoryManager = failureMemoryManager
+        failureMemoryManager = failureMemoryManager,
+        navigationMemoryManager = navigationMemoryManager
     )
     val taskStateMachine = TaskStateMachine()
     @Volatile
@@ -210,22 +219,45 @@ class ExecutionCoordinator(
             }
         }
 
-        when (val enq = commandQueue.enqueue(clean)) {
+        val isBusy = executionJob?.isActive == true
+        val priority = autonomousDeviceAgent.inferPriority(clean)
+        val cleanForQueue = autonomousDeviceAgent.stripQueuePrefix(clean)
+        val missionEnq = autonomousDeviceAgent.missionQueue.enqueue(
+            rawCommand = cleanForQueue,
+            priority = priority,
+            isCurrentlyExecuting = isBusy
+        )
+        if (missionEnq is MissionEnqueueResult.Rejected) {
+            _uiState.value = _uiState.value.copy(
+                statusMessage = missionEnq.reason,
+                missions = autonomousDeviceAgent.missions.value
+            )
+            onCommandLifecycleFinished?.invoke()
+            return
+        }
+        val missionAck = (missionEnq as MissionEnqueueResult.Added).acknowledgementPt
+
+        when (val enq = commandQueue.enqueue(cleanForQueue)) {
             is EnqueueResult.Rejected -> {
-                _uiState.value = _uiState.value.copy(statusMessage = enq.reason)
+                autonomousDeviceAgent.missionQueue.cancelMission(missionEnq.mission.id, enq.reason)
+                _uiState.value = _uiState.value.copy(
+                    statusMessage = enq.reason,
+                    missions = autonomousDeviceAgent.missions.value
+                )
                 onCommandLifecycleFinished?.invoke()
             }
             is EnqueueResult.Added -> {
                 _uiState.value = _uiState.value.copy(
                     lastTranscript = clean,
                     queuedCount = commandQueue.size(),
-                    statusMessage = if (executionJob?.isActive == true) {
-                        "Comando adicionado à fila (posição ${enq.position})."
-                    } else {
-                        "A compreender pedido..."
-                    }
+                    missions = autonomousDeviceAgent.missions.value,
+                    lastReply = if (isBusy) missionAck else _uiState.value.lastReply,
+                    statusMessage = if (isBusy) missionAck else "A compreender pedido..."
                 )
-                if (executionJob?.isActive != true) {
+                if (isBusy && preferencesRepository.settings.value.ttsEnabled) {
+                    speechOutputManager?.speak(missionAck)
+                }
+                if (!isBusy) {
                     processNextInQueue()
                 }
             }
@@ -416,6 +448,7 @@ class ExecutionCoordinator(
         remainingActions.clear()
         currentGoalCompleted = true
         taskStateMachine.cancel(customMessage)
+        autonomousDeviceAgent.missionQueue.cancelAllActiveAndQueued(customMessage)
         commandQueue.clearAllAndReset(AssistantState.READY)
         speechOutputManager?.stop()
         _uiState.value = _uiState.value.copy(
@@ -428,8 +461,23 @@ class ExecutionCoordinator(
             isContinuousLoopActive = false,
             isSpeaking = false,
             taskState = TaskState.CANCELLED,
-            activeTaskSummary = ""
+            activeTaskSummary = "",
+            missions = autonomousDeviceAgent.missions.value,
+            activeMissionState = MissionState.CANCELLED
         )
+    }
+
+    fun cancelMissionById(missionId: String) {
+        val wasActive = autonomousDeviceAgent.activeMission.value?.id == missionId
+        if (wasActive) {
+            emergencyStop("Missão cancelada pelo utilizador.")
+        } else {
+            autonomousDeviceAgent.missionQueue.cancelMission(missionId, "Cancelada pelo utilizador.")
+            _uiState.value = _uiState.value.copy(
+                missions = autonomousDeviceAgent.missions.value,
+                statusMessage = "Missão removida da fila."
+            )
+        }
     }
 
     fun setListeningState(active: Boolean, partialText: String = "") {
@@ -491,6 +539,7 @@ class ExecutionCoordinator(
         currentAutonomousStep = 1
         currentGoalCompleted = true
         currentStepOutcomes.clear()
+        autonomousDeviceAgent.missionQueue.startNext()
 
         executionJob = scope.launch {
             try {
@@ -501,27 +550,52 @@ class ExecutionCoordinator(
                     conversationContext = conversationContext.withCommand(next.text)
                 }
                 when (directIntent) {
-                    is ResolvedIntent.OpenApp -> conversationContext = conversationContext.withApp(directIntent.appName, null)
-                    is ResolvedIntent.PlayStoreInstall -> conversationContext = conversationContext.withApp("Play Store", SmartWorkflows.PLAY_STORE_PACKAGE).withSearch(directIntent.appName)
-                    is ResolvedIntent.SearchInApp -> conversationContext = conversationContext.withApp(directIntent.appName, null).withSearch(directIntent.query)
+                    is ResolvedIntent.OpenApp -> conversationContext = conversationContext.withApp(directIntent.appName, null).withAwaitingMusicArtist(false)
+                    is ResolvedIntent.PlayStoreInstall -> conversationContext = conversationContext.withApp("Play Store", SmartWorkflows.PLAY_STORE_PACKAGE).withSearch(directIntent.appName).withAwaitingMusicArtist(false)
+                    is ResolvedIntent.SearchInApp -> conversationContext = conversationContext.withApp(directIntent.appName, null).withSearch(directIntent.query).withAwaitingMusicArtist(false)
+                    ResolvedIntent.AskMusicArtist -> conversationContext = conversationContext.withAwaitingMusicArtist(true)
                     is ResolvedIntent.PlayMusicSmart -> if (directIntent.query.isNotBlank()) {
                         conversationContext = conversationContext.withMusic(directIntent.query, artist = directIntent.artistHint)
                     }
-                    else -> Unit
+                    else -> conversationContext = conversationContext.withAwaitingMusicArtist(false)
                 }
                 if (directIntent !is ResolvedIntent.ContinuousVideo) {
                     onCommandLifecycleStarted?.invoke()
                 }
                 when (directIntent) {
+                    ResolvedIntent.AskMusicArtist -> {
+                        val ask = "Qual é o cantor que queres ouvir?"
+                        commandQueue.setState(AssistantState.AWAITING_CHOICE)
+                        autonomousDeviceAgent.missionQueue.updateActive(MissionState.COMPLETED, "A aguardar cantor")
+                        recordHistory("user", next.text)
+                        recordHistory("assistant", ask)
+                        _uiState.value = _uiState.value.copy(
+                            state = AssistantState.AWAITING_CHOICE,
+                            lastReply = ask,
+                            statusMessage = ask,
+                            activeEngineLabel = "Conversa Natural",
+                            missions = autonomousDeviceAgent.missions.value,
+                            activeMissionState = MissionState.COMPLETED
+                        )
+                        if (preferencesRepository.settings.value.ttsEnabled) {
+                            speechOutputManager?.speak(ask)
+                        }
+                        commandQueue.completeActive()
+                        onCommandLifecycleFinished?.invoke()
+                        return@launch
+                    }
                     is ResolvedIntent.SmallTalkOrQuestion -> {
                         commandQueue.setState(AssistantState.RESPONDING)
+                        autonomousDeviceAgent.missionQueue.updateActive(MissionState.COMPLETED, "Resposta entregue")
                         recordHistory("user", next.text)
                         recordHistory("assistant", directIntent.quickLocalReply)
                         _uiState.value = _uiState.value.copy(
                             state = AssistantState.RESPONDING,
                             lastReply = directIntent.quickLocalReply,
                             statusMessage = directIntent.quickLocalReply,
-                            activeEngineLabel = "Conversa Natural"
+                            activeEngineLabel = "Conversa Natural",
+                            missions = autonomousDeviceAgent.missions.value,
+                            activeMissionState = MissionState.COMPLETED
                         )
                         if (preferencesRepository.settings.value.ttsEnabled) {
                             speechOutputManager?.speak(directIntent.quickLocalReply)
@@ -532,11 +606,14 @@ class ExecutionCoordinator(
                     is ResolvedIntent.AmbiguousApp -> {
                         val question = "Queres dizer ${directIntent.suggestion} ou outra aplicação?"
                         commandQueue.setState(AssistantState.AWAITING_CHOICE)
+                        autonomousDeviceAgent.missionQueue.updateActive(MissionState.COMPLETED, "A aguardar clarificação")
                         recordHistory("assistant", question)
                         _uiState.value = _uiState.value.copy(
                             state = AssistantState.AWAITING_CHOICE,
                             lastReply = question,
-                            statusMessage = question
+                            statusMessage = question,
+                            missions = autonomousDeviceAgent.missions.value,
+                            activeMissionState = MissionState.COMPLETED
                         )
                         if (preferencesRepository.settings.value.ttsEnabled) {
                             speechOutputManager?.speak(question)
@@ -694,6 +771,10 @@ class ExecutionCoordinator(
                 }
                 is ActionValidationResult.NeedsConfirmation -> {
                     commandQueue.setState(AssistantState.AWAITING_AUTHORIZATION)
+                    autonomousDeviceAgent.missionQueue.updateActive(
+                        MissionState.WAITING_SYSTEM_CONFIRMATION,
+                        validation.category.labelPt
+                    )
                     _uiState.value = _uiState.value.copy(
                         state = AssistantState.AWAITING_AUTHORIZATION,
                         statusMessage = "A aguardar autorização: ${validation.category.labelPt}",
@@ -702,7 +783,9 @@ class ExecutionCoordinator(
                             action = action,
                             riskLabel = validation.category.labelPt,
                             reason = validation.reason
-                        )
+                        ),
+                        missions = autonomousDeviceAgent.missions.value,
+                        activeMissionState = MissionState.WAITING_SYSTEM_CONFIRMATION
                     )
                     if (preferencesRepository.settings.value.ttsEnabled) {
                         speechOutputManager?.speak("Preciso da tua autorização para ${validation.category.labelPt}.")
@@ -711,11 +794,16 @@ class ExecutionCoordinator(
                 }
                 is ActionValidationResult.Approved -> {
                     commandQueue.setState(AssistantState.EXECUTING)
+                    autonomousDeviceAgent.missionQueue.updateActive(
+                        MissionState.RUNNING,
+                        "${action.action.wireName} ${action.target}".trim()
+                    )
                     updateStatus("A executar: ${action.action.wireName} ${action.target}".trim())
                     val result = executeSingleAction(action)
                     currentExecutedCount++
                     currentStepOutcomes.add("${action.action.wireName}: $result")
                     commandQueue.setState(AssistantState.VERIFYING)
+                    autonomousDeviceAgent.missionQueue.updateActive(MissionState.VERIFYING, result.take(64))
                     updateStatus(result)
                     delay(320L)
                 }
@@ -1139,6 +1227,34 @@ class ExecutionCoordinator(
                     }
                 }
             }
+            ActionType.SYSTEM_SETTING_TOGGLE -> {
+                val setting = action.target.ifBlank { "settings" }
+                val opened = appDiscoveryManager.openSystemSetting(setting)
+                val msg = if (opened) {
+                    if (action.direction == "off") {
+                        "Abri as definições de $setting. Confirma ou toca no interruptor para desligar."
+                    } else {
+                        "Abri as definições de $setting. Confirma ou toca no interruptor para ligar."
+                    }
+                } else {
+                    "Não consegui abrir as definições de $setting neste dispositivo."
+                }
+                _uiState.value = _uiState.value.copy(lastReply = msg)
+                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(msg)
+                msg
+            }
+            ActionType.SEARCH_LOCAL_FILES -> {
+                val kind = action.target.ifBlank { "pdf" }
+                val opened = appDiscoveryManager.openFileSearch(kind)
+                val msg = if (opened) {
+                    "Abri o seletor de ficheiros para procurares os teus ficheiros ${kind.uppercase()}."
+                } else {
+                    "Não encontrei uma aplicação de gestão de ficheiros para procurar ${kind.uppercase()}."
+                }
+                _uiState.value = _uiState.value.copy(lastReply = msg)
+                if (preferencesRepository.settings.value.ttsEnabled) speechOutputManager?.speak(msg)
+                msg
+            }
         }
     }
 
@@ -1155,17 +1271,41 @@ class ExecutionCoordinator(
         }
         if (service.findAndClickWithFallback(target)) return true
 
-        val navigator = SmartNavigator(maxSteps = preferencesRepository.settings.value.maxNavigationSteps)
+        val initialPkg = service.captureCurrentSnapshot()?.packageName.orEmpty()
+        val learnedSelectors = autonomousDeviceAgent.getLearnedSelectors(initialPkg)
+        val navigator = SmartNavigator(
+            maxSteps = preferencesRepository.settings.value.maxNavigationSteps,
+            preferredSelectors = learnedSelectors
+        )
         while (true) {
             val snapshot = service.captureCurrentSnapshot() ?: return false
             if (taskStateMachine.recordStepSignatureAndDetectCycle("${snapshot.packageName}:${snapshot.fingerprint}:$normTarget")) {
                 updateStatus("Ciclo de navegação detetado. A interromper repetição sem progresso.")
+                autonomousDeviceAgent.recordNavigationRecovery(
+                    appPackage = snapshot.packageName,
+                    appLabel = "",
+                    intentKey = normTarget,
+                    screenStage = "cycle_guard",
+                    errorNote = "Ciclo repetido detetado",
+                    recoveryStrategy = "abort_loop"
+                )
                 return false
             }
             when (val decision = navigator.decideNext(snapshot, target)) {
                 is NavigationDecision.Found -> {
                     val label = decision.element.displayLabel.ifBlank { target }
-                    return service.findAndClickWithFallback(label)
+                    val clicked = service.findAndClickWithFallback(label)
+                    if (clicked) {
+                        autonomousDeviceAgent.recordNavigationSuccess(
+                            appPackage = snapshot.packageName,
+                            appLabel = "",
+                            intentKey = normTarget,
+                            screenStage = snapshot.currentTab?.label.orEmpty(),
+                            workingSelector = label,
+                            strategyUsed = "smart_navigator"
+                        )
+                    }
+                    return clicked
                 }
                 is NavigationDecision.Scroll -> {
                     updateStatus(decision.reason)
@@ -1189,8 +1329,10 @@ class ExecutionCoordinator(
     private suspend fun finishCommand(status: String, summary: String) {
         if (status == "CONCLUIDO") {
             taskStateMachine.complete(summary)
+            autonomousDeviceAgent.missionQueue.updateActive(MissionState.COMPLETED, summary.take(64))
         } else {
             taskStateMachine.fail(summary)
+            autonomousDeviceAgent.missionQueue.updateActive(MissionState.FAILED, summary.take(64), failureReason = summary)
         }
         isTaskPaused = false
         commandLogDao.insert(
@@ -1211,13 +1353,16 @@ class ExecutionCoordinator(
             queuedCount = commandQueue.size(),
             isContinuousLoopActive = false,
             taskState = if (status == "CONCLUIDO") TaskState.COMPLETED else TaskState.FAILED,
-            activeTaskSummary = ""
+            activeTaskSummary = "",
+            missions = autonomousDeviceAgent.missions.value,
+            activeMissionState = if (status == "CONCLUIDO") MissionState.COMPLETED else MissionState.FAILED
         )
         processNextInQueue()
     }
 
     private suspend fun handleFailure(message: String) {
         taskStateMachine.fail(message)
+        autonomousDeviceAgent.missionQueue.updateActive(MissionState.FAILED, "Falhou", failureReason = message)
         isTaskPaused = false
         commandQueue.setState(AssistantState.ERROR)
         errorLogDao.insert(
@@ -1245,7 +1390,9 @@ class ExecutionCoordinator(
             queuedCount = commandQueue.size(),
             isContinuousLoopActive = false,
             taskState = TaskState.FAILED,
-            activeTaskSummary = ""
+            activeTaskSummary = "",
+            missions = autonomousDeviceAgent.missions.value,
+            activeMissionState = MissionState.FAILED
         )
         if (preferencesRepository.settings.value.ttsEnabled) {
             speechOutputManager?.speak(message)
@@ -1264,7 +1411,9 @@ class ExecutionCoordinator(
                 "${ctx.currentState.labelPt}${if (ctx.targetAppName.isNotBlank()) " · ${ctx.targetAppName}" else ""}"
             } else {
                 ""
-            }
+            },
+            missions = autonomousDeviceAgent.missions.value,
+            activeMissionState = autonomousDeviceAgent.activeMission.value?.state
         )
     }
 

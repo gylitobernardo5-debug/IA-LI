@@ -100,6 +100,8 @@ fun IaIiApp(
     val failureMemories by viewModel.failureMemories.collectAsStateWithLifecycle()
     val audioInputSnapshot by viewModel.audioInputSnapshot.collectAsStateWithLifecycle()
     val voiceModelStatus by viewModel.voiceModelStatus.collectAsStateWithLifecycle()
+    val supertonicModelStatus by viewModel.supertonicModelStatus.collectAsStateWithLifecycle()
+    val aiAttemptHistory by viewModel.aiAttemptHistory.collectAsStateWithLifecycle()
     val voiceDiagnostics by viewModel.voiceDiagnostics.collectAsStateWithLifecycle()
     val activeVoiceEngineLabel by viewModel.activeVoiceEngineLabel.collectAsStateWithLifecycle()
     val nativeVoices by viewModel.nativeVoices.collectAsStateWithLifecycle()
@@ -136,7 +138,15 @@ fun IaIiApp(
             onCancelDownload = viewModel::cancelVoiceModelDownload,
             onVerifyModel = viewModel::verifyVoiceModel,
             onRepairModel = viewModel::repairVoiceModel,
-            onDeleteModel = viewModel::deleteVoiceModel
+            onDeleteModel = viewModel::deleteVoiceModel,
+            supertonicModelStatus = supertonicModelStatus,
+            onSelectNeuralModel = viewModel::setVoiceNeuralModelId,
+            onSelectSupertonicSpeaker = viewModel::setVoiceSupertonicSpeakerId,
+            onPreviewNeuralVoice = viewModel::previewNeuralVoice,
+            onStartSupertonicDownload = viewModel::startSupertonicDownload,
+            onVerifySupertonicModel = viewModel::verifySupertonicModel,
+            onRepairSupertonicModel = viewModel::repairSupertonicModel,
+            onDeleteSupertonicModel = viewModel::deleteSupertonicModel
         )
     }
 
@@ -260,6 +270,7 @@ fun IaIiApp(
                             onPauseTask = viewModel::pauseCurrentTask,
                             onResumeTask = viewModel::resumeCurrentTask,
                             onOpenVoiceMotor = viewModel::openVoiceMotor,
+                            onCancelMission = viewModel::cancelMission,
                             modifier = contentModifier
                         )
                         AppDestination.PROMPT -> CustomPromptScreen(
@@ -293,6 +304,7 @@ fun IaIiApp(
                             onAddCustomEngine = viewModel::addCustomEngine,
                             onDeleteCustomEngine = viewModel::deleteCustomEngine,
                             onDismissFeedback = viewModel::clearEngineFeedback,
+                            attemptHistory = aiAttemptHistory,
                             modifier = contentModifier
                         )
                         AppDestination.APPS -> ApplicationsScreen(

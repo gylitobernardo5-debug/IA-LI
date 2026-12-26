@@ -4,9 +4,11 @@ import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +43,36 @@ data class PiperModelAssets(
         val onnxMb = String.format(java.util.Locale.US, "%.1f MB", onnxSizeBytes.toDouble() / (1024.0 * 1024.0))
         val dictNote = if (hasPortugueseDict) "pt_dict/roa/pt OK" else "sem pt_dict"
         return "ONNX $onnxMb, tokens.txt OK, espeak-ng-data OK ($dictNote)"
+    }
+}
+
+data class SupertonicModelAssets(
+    val durationPredictor: File?,
+    val textEncoder: File?,
+    val vectorEstimator: File?,
+    val vocoder: File?,
+    val ttsJson: File?,
+    val unicodeIndexer: File?,
+    val voiceStyle: File?,
+    val missingItems: List<String>,
+    val totalSizeBytes: Long = 0L
+) {
+    val allReady: Boolean
+        get() = missingItems.isEmpty() &&
+            durationPredictor != null &&
+            textEncoder != null &&
+            vectorEstimator != null &&
+            vocoder != null &&
+            ttsJson != null &&
+            unicodeIndexer != null &&
+            voiceStyle != null
+
+    fun summary(): String {
+        if (!allReady) {
+            return "Supertonic incompleto (falta: ${missingItems.joinToString(", ")})"
+        }
+        val mb = String.format(java.util.Locale.US, "%.1f MB", totalSizeBytes.toDouble() / (1024.0 * 1024.0))
+        return "Supertonic 3 INT8 OK ($mb, 7/7 ficheiros prontos)"
     }
 }
 
@@ -368,6 +400,176 @@ class PiperSherpaEngine(context: Context) {
         }
     }
 
+    /**
+     * Inicializa o modelo Supertonic 3 INT8 (sherpa-onnx v1.13.8) libertando previamente o Tugão
+     * para evitar manter dois motores ONNX pesados em RAM ao mesmo tempo no Itel A50.
+     */
+    fun initializeAndVerifySupertonic(modelDir: File): PiperInitResult {
+        val nativeStatus = checkNativeLibrary()
+        if (nativeStatus is PiperRuntimeStatus.Unavailable) {
+            return failInit(nativeStatus.reason)
+        }
+        val assets = findSupertonicAssets(modelDir)
+        _diagnostics.value = _diagnostics.value.copy(assetsStatus = assets.summary())
+        if (!assets.allReady) {
+            return failInit("Ficheiros do Supertonic 3 incompletos: ${assets.missingItems.joinToString(", ")}.")
+        }
+
+        val key = "supertonic|${assets.vectorEstimator!!.absolutePath}|${assets.totalSizeBytes}"
+        synchronized(engineLock) {
+            val existing = activeTts
+            if (existing != null && activeAssetKey == key && initializedSampleRate > 0) {
+                return PiperInitResult.Initialized(
+                    sampleRateHz = initializedSampleRate,
+                    numSpeakers = initializedSpeakers,
+                    version = VoiceModelCatalog.SHERPA_ONNX_VERSION,
+                    prepTimeMs = _diagnostics.value.lastPrepTimeMs
+                )
+            }
+
+            releaseLocked()
+            val startMs = SystemClock.elapsedRealtime()
+            return try {
+                val supertonicCfg = OfflineTtsSupertonicModelConfig(
+                    durationPredictor = assets.durationPredictor!!.absolutePath,
+                    textEncoder = assets.textEncoder!!.absolutePath,
+                    vectorEstimator = assets.vectorEstimator.absolutePath,
+                    vocoder = assets.vocoder!!.absolutePath,
+                    ttsJson = assets.ttsJson!!.absolutePath,
+                    unicodeIndexer = assets.unicodeIndexer!!.absolutePath,
+                    voiceStyle = assets.voiceStyle!!.absolutePath
+                )
+                val modelConfig = OfflineTtsModelConfig(
+                    supertonic = supertonicCfg,
+                    numThreads = recommendedThreads(),
+                    debug = false,
+                    provider = "cpu"
+                )
+                val ttsConfig = OfflineTtsConfig(
+                    model = modelConfig,
+                    maxNumSentences = 1,
+                    silenceScale = 0.2f
+                )
+                val instance = OfflineTts(assetManager = null, config = ttsConfig)
+                val sr = instance.sampleRate()
+                val speakers = instance.numSpeakers().coerceAtLeast(1)
+                val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                if (sr <= 0) {
+                    runCatching { instance.release() }
+                    failInit("Supertonic 3 inicializou com taxa de amostragem inválida ($sr Hz).")
+                } else {
+                    activeTts = instance
+                    activeAssetKey = key
+                    initializedSampleRate = sr
+                    initializedSpeakers = speakers
+                    lastInitError = null
+                    _diagnostics.value = _diagnostics.value.copy(
+                        assetsStatus = assets.summary(),
+                        initResult = "Supertonic OK ($sr Hz, $speakers vozes, ${elapsedMs}ms)",
+                        lastPrepTimeMs = elapsedMs,
+                        lastTechnicalError = null
+                    )
+                    PiperInitResult.Initialized(sr, speakers, VoiceModelCatalog.SHERPA_ONNX_VERSION, elapsedMs)
+                }
+            } catch (t: Throwable) {
+                releaseLocked()
+                val msg = buildDetailedError("Falha ao inicializar Supertonic 3 INT8", t)
+                Log.w(TAG, "supertonic_init_fail $msg")
+                failInit(msg)
+            }
+        }
+    }
+
+    /**
+     * Gera áudio WAV com Supertonic 3 INT8 (voz masculina M1..M5 via sid 5..9, idioma "pt").
+     * Deve ser chamado APENAS em Dispatchers.IO.
+     */
+    fun synthesizeSupertonicToWavOrFail(
+        text: String,
+        modelDir: File,
+        speakerId: Int,
+        speechRate: Float,
+        outputFile: File,
+        numSteps: Int = 5,
+        langCode: String = "pt"
+    ): Result<File> {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Texto vazio para síntese Supertonic 3."))
+        }
+        val initResult = initializeAndVerifySupertonic(modelDir)
+        if (initResult is PiperInitResult.Failed) {
+            return Result.failure(IllegalStateException(initResult.reason))
+        }
+        val safeSpeed = speechRate.coerceIn(0.6f, 1.6f)
+        val safeSid = speakerId.coerceIn(0, (initializedSpeakers - 1).coerceAtLeast(0))
+        val safeSteps = numSteps.coerceIn(2, 10)
+
+        return synchronized(engineLock) {
+            val tts = activeTts
+                ?: return@synchronized Result.failure(IllegalStateException("Instância Supertonic 3 indisponível."))
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                outputFile.parentFile?.mkdirs()
+                if (outputFile.exists()) outputFile.delete()
+
+                val genCfg = GenerationConfig(
+                    silenceScale = 0.2f,
+                    speed = safeSpeed,
+                    sid = safeSid,
+                    numSteps = safeSteps,
+                    extra = mapOf("lang" to langCode)
+                )
+                val audio = tts.generateWithConfig(cleanText, genCfg)
+                val genMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val samples = audio.samples
+                val sr = audio.sampleRate
+
+                val validationErr = validateGeneratedSamples(samples, sr)
+                if (validationErr != null) {
+                    val diagMsg = "$validationErr (modelo=Supertonic3, sid=$safeSid, genMs=$genMs)"
+                    lastInitError = diagMsg
+                    _diagnostics.value = _diagnostics.value.copy(
+                        lastSamplesCount = samples.size,
+                        lastSampleRateHz = sr,
+                        lastPeakAmplitude = 0f,
+                        lastGenTimeMs = genMs,
+                        lastTechnicalError = diagMsg
+                    )
+                    return@synchronized Result.failure(IllegalStateException(diagMsg))
+                }
+
+                normalizeQuietSamplesInPlace(samples)
+                val peak = computePeakAmplitude(samples)
+                val saved = audio.save(outputFile.absolutePath)
+                if (!saved || !outputFile.exists() || outputFile.length() <= 44L) {
+                    outputFile.delete()
+                    val msg = "Não foi possível gravar WAV Supertonic (${outputFile.name})."
+                    return@synchronized Result.failure(IllegalStateException(msg))
+                }
+
+                lastInitError = null
+                _diagnostics.value = _diagnostics.value.copy(
+                    lastSamplesCount = samples.size,
+                    lastSampleRateHz = sr,
+                    lastPeakAmplitude = peak,
+                    lastGenTimeMs = genMs,
+                    lastPlaybackError = null,
+                    lastTechnicalError = null
+                )
+                Log.i(TAG, "supertonic_ok sid=$safeSid samples=${samples.size} sr=$sr peak=${String.format(java.util.Locale.US, "%.3f", peak)} genMs=$genMs")
+                Result.success(outputFile)
+            } catch (t: Throwable) {
+                runCatching { outputFile.delete() }
+                val genMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val msg = buildDetailedError("Falha na síntese Supertonic 3 (genMs=$genMs)", t)
+                lastInitError = msg
+                _diagnostics.value = _diagnostics.value.copy(lastGenTimeMs = genMs, lastTechnicalError = msg)
+                Result.failure(IllegalStateException(msg, t))
+            }
+        }
+    }
+
     fun release() {
         synchronized(engineLock) {
             releaseLocked()
@@ -443,7 +645,23 @@ class PiperSherpaEngine(context: Context) {
         }
 
         /**
-         * Valida se o áudio gerado é realmente utilizável (não vazio, sr válido, sem NaN/silêncio absoluto).
+         * Normaliza ligeiramente áudio muito baixo para evitar fala inaudível no altifalante do Itel A50.
+         */
+        fun normalizeQuietSamplesInPlace(samples: FloatArray, minPeak: Float = 0.25f, targetPeak: Float = 0.80f): Float {
+            val peak = computePeakAmplitude(samples)
+            if (peak in 0.0001f..minPeak) {
+                val gain = (targetPeak / peak).coerceAtMost(6.0f)
+                for (i in samples.indices) {
+                    val v = samples[i] * gain
+                    samples[i] = v.coerceIn(-0.98f, 0.98f)
+                }
+                return computePeakAmplitude(samples)
+            }
+            return peak
+        }
+
+        /**
+         * Valida se o áudio gerado é realmente utilizável (não vazio, sr válido, duração > 0, sem NaN/silêncio absoluto).
          * Devolve null quando válido ou uma mensagem técnica clara quando inválido.
          */
         fun validateGeneratedSamples(samples: FloatArray, sampleRate: Int): String? {
@@ -463,7 +681,68 @@ class PiperSherpaEngine(context: Context) {
             if (!hasFinite || peak < 0.0001f) {
                 return "Motor neural devolveu apenas silêncio (samples=${samples.size}, sr=$sampleRate, peak=$peak)."
             }
+            if (samples.size.toDouble() / sampleRate.toDouble() <= 0.0) {
+                return "Motor neural devolveu áudio com duração nula (samples=${samples.size}, sr=$sampleRate)."
+            }
             return null
+        }
+
+        fun findSupertonicAssets(modelDir: File): SupertonicModelAssets {
+            val required = VoiceModelCatalog.supertonicModel.requiredFiles
+            if (!modelDir.exists() || !modelDir.isDirectory) {
+                return SupertonicModelAssets(
+                    durationPredictor = null,
+                    textEncoder = null,
+                    vectorEstimator = null,
+                    vocoder = null,
+                    ttsJson = null,
+                    unicodeIndexer = null,
+                    voiceStyle = null,
+                    missingItems = required
+                )
+            }
+
+            fun locate(name: String): File? {
+                val direct = File(modelDir, name)
+                if (direct.isFile && direct.length() > 0L && direct.canRead()) return direct
+                return modelDir.walkTopDown().maxDepth(3).firstOrNull {
+                    it.isFile &&
+                        !it.absolutePath.contains(".extract_staging") &&
+                        it.name.equals(name, ignoreCase = true) &&
+                        it.length() > 0L &&
+                        it.canRead()
+                }
+            }
+
+            val dp = locate("duration_predictor.int8.onnx")
+            val te = locate("text_encoder.int8.onnx")
+            val ve = locate("vector_estimator.int8.onnx")
+            val voc = locate("vocoder.int8.onnx")
+            val json = locate("tts.json")
+            val idx = locate("unicode_indexer.bin")
+            val vs = locate("voice.bin")
+
+            val missing = buildList {
+                if (dp == null) add("duration_predictor.int8.onnx")
+                if (te == null) add("text_encoder.int8.onnx")
+                if (ve == null) add("vector_estimator.int8.onnx")
+                if (voc == null) add("vocoder.int8.onnx")
+                if (json == null) add("tts.json")
+                if (idx == null) add("unicode_indexer.bin")
+                if (vs == null) add("voice.bin")
+            }
+            val totalBytes = listOfNotNull(dp, te, ve, voc, json, idx, vs).sumOf { it.length() }
+            return SupertonicModelAssets(
+                durationPredictor = dp,
+                textEncoder = te,
+                vectorEstimator = ve,
+                vocoder = voc,
+                ttsJson = json,
+                unicodeIndexer = idx,
+                voiceStyle = vs,
+                missingItems = missing,
+                totalSizeBytes = totalBytes
+            )
         }
 
         fun findOnnxFile(modelDir: File): File? {

@@ -38,7 +38,9 @@ data class UserSettings(
     val voicePreferredMode: String = "neural_offline",
     val preferredAudioInputId: Int = -1,
     val preferredMusicSource: String = "auto",
-    val maxRecoveryRetries: Int = 3
+    val maxRecoveryRetries: Int = 3,
+    val voiceNeuralModelId: String = "vits-piper-pt_PT-tugao-medium",
+    val voiceSupertonicSpeakerId: Int = 5
 )
 
 class PreferencesRepository(context: Context) {
@@ -83,7 +85,10 @@ class PreferencesRepository(context: Context) {
             voicePreferredMode = prefs.getString(KEY_VOICE_PREFERRED_MODE, "neural_offline") ?: "neural_offline",
             preferredAudioInputId = prefs.getInt(KEY_PREFERRED_AUDIO_INPUT, -1),
             preferredMusicSource = prefs.getString(KEY_PREFERRED_MUSIC_SOURCE, "auto") ?: "auto",
-            maxRecoveryRetries = prefs.getInt(KEY_MAX_RECOVERY_RETRIES, 3).coerceIn(1, 5)
+            maxRecoveryRetries = prefs.getInt(KEY_MAX_RECOVERY_RETRIES, 3).coerceIn(1, 5),
+            voiceNeuralModelId = prefs.getString(KEY_VOICE_NEURAL_MODEL_ID, "vits-piper-pt_PT-tugao-medium")
+                ?: "vits-piper-pt_PT-tugao-medium",
+            voiceSupertonicSpeakerId = prefs.getInt(KEY_VOICE_SUPERTONIC_SPEAKER_ID, 5).coerceIn(5, 9)
         )
     }
 
@@ -121,6 +126,8 @@ class PreferencesRepository(context: Context) {
             .putInt(KEY_PREFERRED_AUDIO_INPUT, updated.preferredAudioInputId)
             .putString(KEY_PREFERRED_MUSIC_SOURCE, updated.preferredMusicSource)
             .putInt(KEY_MAX_RECOVERY_RETRIES, updated.maxRecoveryRetries.coerceIn(1, 5))
+            .putString(KEY_VOICE_NEURAL_MODEL_ID, updated.voiceNeuralModelId)
+            .putInt(KEY_VOICE_SUPERTONIC_SPEAKER_ID, updated.voiceSupertonicSpeakerId.coerceIn(5, 9))
             .apply()
         _settings.value = updated
     }
@@ -166,5 +173,7 @@ class PreferencesRepository(context: Context) {
         private const val KEY_PREFERRED_AUDIO_INPUT = "preferred_audio_input"
         private const val KEY_PREFERRED_MUSIC_SOURCE = "preferred_music_source"
         private const val KEY_MAX_RECOVERY_RETRIES = "max_recovery_retries"
+        private const val KEY_VOICE_NEURAL_MODEL_ID = "voice_neural_model_id"
+        private const val KEY_VOICE_SUPERTONIC_SPEAKER_ID = "voice_supertonic_speaker_id"
     }
 }

@@ -14,6 +14,7 @@ import com.example.iaii.diagnostics.DiagnosticItem
 import com.example.iaii.engines.EngineConfig
 import com.example.iaii.engines.EngineTestResult
 import com.example.iaii.engines.ModelCatalogItem
+import com.example.iaii.ai.AiAttemptRecord
 import com.example.iaii.ai.PromptBuilder
 import com.example.iaii.execution.AssistantSnapshotUi
 import com.example.iaii.execution.ChoiceOption
@@ -28,6 +29,7 @@ import com.example.iaii.voice.NativeVoiceOption
 import com.example.iaii.voice.VoiceApiTester
 import com.example.iaii.voice.VoiceConnectionResult
 import com.example.iaii.voice.VoiceEvent
+import com.example.iaii.voice.VoiceModelCatalog
 import com.example.iaii.voice.VoiceModelInfo
 import com.example.iaii.voice.VoiceModelStatus
 import com.example.iaii.voice.VoiceModelTestStatus
@@ -95,6 +97,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     val audioInputSnapshot: StateFlow<AudioInputSnapshot> = container.audioInputManager.snapshot
     val voiceModelStatus: StateFlow<VoiceModelStatus> = container.voiceModelManager.status
+    val supertonicModelStatus: StateFlow<VoiceModelStatus> = container.voiceModelManager.supertonicStatus
+    val aiAttemptHistory: StateFlow<List<AiAttemptRecord>> = container.aiOrchestrator.attemptHistory
     val voiceDiagnostics: StateFlow<com.example.iaii.voice.VoiceDiagnostics> = container.voiceModelManager.diagnostics
     val activeVoiceEngineLabel: StateFlow<String> = container.speechOutputManager.activeEngineLabel
     val nativeVoices: StateFlow<List<NativeVoiceOption>> = container.speechOutputManager.availableNativeVoices
@@ -241,6 +245,10 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun denyPendingAction() {
         container.executionCoordinator.denyPendingAction()
+    }
+
+    fun cancelMission(missionId: String) {
+        container.executionCoordinator.cancelMissionById(missionId)
     }
 
     // --- Prompt personalizado ---
@@ -713,7 +721,8 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     fun openVoiceMotor() {
         // Abre imediatamente sem bloquear a thread principal (evita ANR no Itel A50)
         _showVoiceMotorSheet.value = true
-        container.voiceModelManager.refreshStatusAsync()
+        container.voiceModelManager.refreshStatusAsync(VoiceModelCatalog.defaultModel)
+        container.voiceModelManager.refreshStatusAsync(VoiceModelCatalog.supertonicModel)
         container.speechOutputManager.loadNativeVoicesAsync()
     }
 
@@ -778,7 +787,54 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun deleteVoiceModel() {
         viewModelScope.launch {
-            container.voiceModelManager.deleteModel()
+            container.voiceModelManager.deleteModel(VoiceModelCatalog.defaultModel)
+        }
+    }
+
+    fun setVoiceNeuralModelId(modelId: String) {
+        val valid = VoiceModelCatalog.findById(modelId)?.id ?: VoiceModelCatalog.TUGAO_MODEL_ID
+        container.preferencesRepository.update {
+            it.copy(
+                voicePreferredMode = "neural_offline",
+                voiceNeuralModelId = valid
+            )
+        }
+    }
+
+    fun setVoiceSupertonicSpeakerId(speakerId: Int) {
+        container.preferencesRepository.update {
+            it.copy(voiceSupertonicSpeakerId = speakerId.coerceIn(5, 9))
+        }
+    }
+
+    fun previewNeuralVoice(modelId: String, speakerId: Int) {
+        container.speechOutputManager.previewVoiceStyle(
+            modelId = modelId,
+            supertonicSpeakerId = speakerId.coerceIn(5, 9)
+        )
+    }
+
+    fun startSupertonicDownload() {
+        container.voiceModelManager.startDownload(VoiceModelCatalog.supertonicModel)
+    }
+
+    fun verifySupertonicModel() {
+        container.voiceModelManager.verifyModelAsync(VoiceModelCatalog.supertonicModel)
+    }
+
+    fun repairSupertonicModel() {
+        container.voiceModelManager.repairModelAsync(VoiceModelCatalog.supertonicModel)
+    }
+
+    fun deleteSupertonicModel() {
+        viewModelScope.launch {
+            container.voiceModelManager.deleteModel(VoiceModelCatalog.supertonicModel)
+        }
+    }
+
+    fun clearNavigationMemory() {
+        viewModelScope.launch {
+            container.navigationMemoryManager.clearAll()
         }
     }
 

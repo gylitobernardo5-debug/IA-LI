@@ -16,6 +16,18 @@ package com.example.iaii.voice
  *  - Dataset original (OHF-Voice/voice-datasets): CC0
  *  - Motor sherpa-onnx: Apache 2.0
  */
+enum class VoiceModelArchitecture {
+    VITS_PIPER,
+    SUPERTONIC_3
+}
+
+data class SupertonicVoicePreset(
+    val speakerId: Int,
+    val code: String,
+    val labelPt: String,
+    val styleHint: String
+)
+
 data class VoiceModelSpec(
     val id: String,
     val displayName: String,
@@ -37,16 +49,32 @@ data class VoiceModelSpec(
     val sourcePage: String,
     val supportsBreathTags: Boolean,
     val sherpaOnnxVersion: String,
-    val notes: String
+    val notes: String,
+    val architectureType: VoiceModelArchitecture = VoiceModelArchitecture.VITS_PIPER,
+    val requiredFiles: List<String> = emptyList()
 )
 
 object VoiceModelCatalog {
     const val TUGAO_MODEL_ID = "vits-piper-pt_PT-tugao-medium"
+    const val SUPERTONIC_MODEL_ID = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11"
     const val SHERPA_ONNX_VERSION = "1.13.8"
     const val SHERPA_ONNX_AAR_FILE = "sherpa-onnx-static-link-onnxruntime-1.13.8.aar"
     const val SHERPA_ONNX_AAR_SHA256 = "b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471"
     const val TUGAO_ARCHIVE_SHA256 = "6b4f0a7bfc957bef26d6ac0703a8fa1ba659c8ab2df8b294f20206551859070c"
     const val TUGAO_ARCHIVE_EXACT_BYTES = 67_195_014L
+    const val SUPERTONIC_ARCHIVE_EXACT_BYTES = 128_774_318L
+
+    /**
+     * Vozes masculinas oficiais incluídas em `voice.bin` do Supertonic 3
+     * (ordem alfabética: F1..F5 nos IDs 0..4, M1..M5 nos IDs 5..9).
+     */
+    val supertonicMaleVoices: List<SupertonicVoicePreset> = listOf(
+        SupertonicVoicePreset(5, "M1", "Masculina 1 (Equilibrada)", "Natural e clara para conversa diária"),
+        SupertonicVoicePreset(6, "M2", "Masculina 2 (Grave)", "Tom mais calmo e profissional"),
+        SupertonicVoicePreset(7, "M3", "Masculina 3 (Dinâmica)", "Mais expressiva para respostas rápidas"),
+        SupertonicVoicePreset(8, "M4", "Masculina 4 (Suave)", "Dicção leve para leitura contínua"),
+        SupertonicVoicePreset(9, "M5", "Masculina 5 (Firme)", "Boa presença para comandos e alertas")
+    )
 
     val defaultModel = VoiceModelSpec(
         id = TUGAO_MODEL_ID,
@@ -70,10 +98,46 @@ object VoiceModelCatalog {
         sourcePage = "https://huggingface.co/csukuangfj/vits-piper-pt_PT-tugao-medium",
         supportsBreathTags = false,
         sherpaOnnxVersion = SHERPA_ONNX_VERSION,
-        notes = "Voz masculina natural em português europeu (compatível com pt-MZ/pt-PT). Não suporta tags de respiração. Usa sherpa-onnx $SHERPA_ONNX_VERSION com espeak-ng embutido e ONNX Runtime ligado estaticamente para armeabi-v7a."
+        notes = "Voz masculina natural em português europeu (compatível com pt-MZ/pt-PT). Não suporta tags de respiração. Usa sherpa-onnx $SHERPA_ONNX_VERSION com espeak-ng embutido e ONNX Runtime ligado estaticamente para armeabi-v7a.",
+        architectureType = VoiceModelArchitecture.VITS_PIPER,
+        requiredFiles = listOf("pt_PT-tugao-medium.onnx", "tokens.txt", "espeak-ng-data")
     )
 
-    val allModels: List<VoiceModelSpec> = listOf(defaultModel)
+    val supertonicModel = VoiceModelSpec(
+        id = SUPERTONIC_MODEL_ID,
+        displayName = "Supertonic 3 INT8 (Multilíngue pt)",
+        languageTag = "pt",
+        gender = "Masculino (M1–M5)",
+        architecture = "Supertonic 3 INT8 (sherpa-onnx $SHERPA_ONNX_VERSION)",
+        quality = "INT8 (44.1 kHz, 5 vozes masculinas)",
+        sampleRateHz = 44100,
+        approximateSizeBytes = SUPERTONIC_ARCHIVE_EXACT_BYTES,
+        expectedArchiveSha256 = "", // Calculado e registado no dispositivo após transferência
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+        archiveFileName = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+        localFolderName = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11",
+        onnxFileName = "vector_estimator.int8.onnx",
+        tokensFileName = "unicode_indexer.bin",
+        configJsonFileName = "tts.json",
+        espeakDataDirName = "",
+        license = "Pesos: OpenRAIL-M (Supertone) • Runtime sherpa-onnx: Apache 2.0",
+        sourcePage = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+        supportsBreathTags = false,
+        sherpaOnnxVersion = SHERPA_ONNX_VERSION,
+        notes = "Suporta 31 idiomas incluindo português (pt) e 5 vozes masculinas (M1–M5) no ficheiro voice.bin. Transferência ~122.8 MB. Mantém Tugão como alternativa até validar velocidade e qualidade no Itel A50 (armeabi-v7a).",
+        architectureType = VoiceModelArchitecture.SUPERTONIC_3,
+        requiredFiles = listOf(
+            "duration_predictor.int8.onnx",
+            "text_encoder.int8.onnx",
+            "vector_estimator.int8.onnx",
+            "vocoder.int8.onnx",
+            "tts.json",
+            "unicode_indexer.bin",
+            "voice.bin"
+        )
+    )
+
+    val allModels: List<VoiceModelSpec> = listOf(defaultModel, supertonicModel)
 
     fun findById(id: String): VoiceModelSpec? = allModels.firstOrNull { it.id == id }
 }

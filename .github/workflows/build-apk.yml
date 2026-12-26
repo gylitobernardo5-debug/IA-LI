@@ -278,12 +278,12 @@ jobs:
                   import struct
                   if struct.unpack_from("<H", so_bytes, 18)[0] != 40:
                       sys.exit("Wrong e_machine for armeabi-v7a libsherpa-onnx-jni.so!")
-                  for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+                  for marker in (b"espeak-ng-data", b"phontab", b"pt_dict", b"supertonic", b"vector_estimator", b"unicode_indexer"):
                       if marker not in so_bytes:
-                          sys.exit(f"Missing espeak-ng marker {marker!r} inside APK lib/armeabi-v7a/libsherpa-onnx-jni.so!")
+                          sys.exit(f"Missing required marker {marker!r} inside APK lib/armeabi-v7a/libsherpa-onnx-jni.so!")
                   if b"phoneme_codepoints is empty" in so_bytes:
                       sys.exit("Regression: libsherpa-onnx-jni.so lacks built-in espeak-ng frontend!")
-                  print("armeabi-v7a libsherpa-onnx-jni.so (ELF32 EM_ARM + espeak-ng/phontab/pt_dict) VERIFIED.")
+                  print("armeabi-v7a libsherpa-onnx-jni.so (ELF32 EM_ARM + espeak-ng/phontab/pt_dict + supertonic) VERIFIED.")
               else:
                   sys.exit("No native .so libraries found inside APK — libsherpa-onnx-jni.so is missing!")
           print(f"APK integrity verified: {apk} ({size} bytes)")

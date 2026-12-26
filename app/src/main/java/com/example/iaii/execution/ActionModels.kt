@@ -42,7 +42,9 @@ enum class ActionType(val wireName: String) {
     MEDIA_CONTROL("media_control"),
     VOLUME_CONTROL("volume_control"),
     REPEAT_LAST_ACTION("repeat_last_action"),
-    GO_BACK_CONTEXT("go_back_context");
+    GO_BACK_CONTEXT("go_back_context"),
+    SYSTEM_SETTING_TOGGLE("system_setting_toggle"),
+    SEARCH_LOCAL_FILES("search_local_files");
 
     companion object {
         fun fromWireName(value: String): ActionType? {

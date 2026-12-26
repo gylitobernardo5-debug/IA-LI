@@ -84,10 +84,19 @@ fun VoiceMotorDialog(
     onCancelDownload: () -> Unit,
     onVerifyModel: () -> Unit = {},
     onRepairModel: () -> Unit = {},
-    onDeleteModel: () -> Unit
+    onDeleteModel: () -> Unit,
+    supertonicModelStatus: VoiceModelStatus = VoiceModelStatus(spec = VoiceModelCatalog.supertonicModel),
+    onSelectNeuralModel: (String) -> Unit = {},
+    onSelectSupertonicSpeaker: (Int) -> Unit = {},
+    onPreviewNeuralVoice: (String, Int) -> Unit = { _, _ -> },
+    onStartSupertonicDownload: () -> Unit = {},
+    onVerifySupertonicModel: () -> Unit = {},
+    onRepairSupertonicModel: () -> Unit = {},
+    onDeleteSupertonicModel: () -> Unit = {}
 ) {
     var phraseText by remember { mutableStateOf(SpeechOutputManager.DEFAULT_TEST_PHRASE) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDeleteSupertonicConfirm by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
 
     if (showDeleteConfirm) {
@@ -114,6 +123,37 @@ fun VoiceMotorDialog(
                 TextButton(
                     onClick = { showDeleteConfirm = false },
                     modifier = Modifier.testTag("voice_model_delete_cancel_button")
+                ) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    if (showDeleteSupertonicConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteSupertonicConfirm = false },
+            title = { Text("Apagar modelo Supertonic 3?") },
+            text = {
+                Text(
+                    "Esta acção remove o arquivo ${supertonicModelStatus.spec.archiveFileName} e todos os ficheiros extraídos (~${VoiceModelManager.formatMb(supertonicModelStatus.spec.approximateSizeBytes)}). O modelo Tugão permanece intacto."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteSupertonicConfirm = false
+                        onDeleteSupertonicModel()
+                    },
+                    modifier = Modifier.testTag("supertonic_delete_confirm_button")
+                ) {
+                    Text("Apagar")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteSupertonicConfirm = false },
+                    modifier = Modifier.testTag("supertonic_delete_cancel_button")
                 ) {
                     Text("Cancelar")
                 }
@@ -194,7 +234,7 @@ fun VoiceMotorDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf(
-                            "neural_offline" to "Neural Offline (Tugão)",
+                            "neural_offline" to "Neural Offline",
                             "android_native" to "Android Masculino",
                             "external_api" to "API Externa"
                         ).forEach { (modeId, label) ->
@@ -204,6 +244,68 @@ fun VoiceMotorDialog(
                                 label = { Text(label) },
                                 modifier = Modifier.testTag("voice_mode_$modeId")
                             )
+                        }
+                    }
+                    if (settings.voicePreferredMode == "neural_offline") {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text(
+                            text = "Motor neural preferido (ambos preservados)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.voiceNeuralModelId == VoiceModelCatalog.TUGAO_MODEL_ID,
+                                onClick = { onSelectNeuralModel(VoiceModelCatalog.TUGAO_MODEL_ID) },
+                                label = { Text("Tugão (pt-PT)") },
+                                modifier = Modifier.testTag("voice_neural_tugao")
+                            )
+                            FilterChip(
+                                selected = settings.voiceNeuralModelId == VoiceModelCatalog.SUPERTONIC_MODEL_ID,
+                                onClick = { onSelectNeuralModel(VoiceModelCatalog.SUPERTONIC_MODEL_ID) },
+                                label = { Text("Supertonic 3 INT8 (pt)") },
+                                modifier = Modifier.testTag("voice_neural_supertonic")
+                            )
+                        }
+                        if (settings.voiceNeuralModelId == VoiceModelCatalog.SUPERTONIC_MODEL_ID) {
+                            Text(
+                                text = "Voz masculina Supertonic 3 (M1–M5)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                VoiceModelCatalog.supertonicMaleVoices.forEach { preset ->
+                                    FilterChip(
+                                        selected = settings.voiceSupertonicSpeakerId == preset.speakerId,
+                                        onClick = { onSelectSupertonicSpeaker(preset.speakerId) },
+                                        label = { Text("${preset.code} · ${preset.labelPt.substringAfter('(').removeSuffix(")")}") },
+                                        modifier = Modifier.testTag("supertonic_speaker_${preset.code.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onPreviewNeuralVoice(
+                                    settings.voiceNeuralModelId,
+                                    settings.voiceSupertonicSpeakerId
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("voice_neural_preview_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Ouvir amostra do estilo selecionado")
                         }
                     }
                 }
@@ -555,6 +657,197 @@ fun VoiceMotorDialog(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Modelo offline opcional: Supertonic 3 INT8 (pt, M1–M5)
+                SectionCard(modifier = Modifier.testTag("supertonic_model_card")) {
+                    SectionHeader(
+                        title = "Modelo offline: ${supertonicModelStatus.spec.displayName}",
+                        subtitle = "${supertonicModelStatus.spec.architecture} • ~${VoiceModelManager.formatMb(supertonicModelStatus.spec.approximateSizeBytes)}"
+                    )
+                    Text(
+                        text = "Estado: ${supertonicModelStatus.state.label}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("supertonic_model_state_text")
+                    )
+                    Text(
+                        text = "Licença: ${supertonicModelStatus.spec.license}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (supertonicModelStatus.state == VoiceModelState.DOWNLOADING ||
+                        supertonicModelStatus.state == VoiceModelState.VERIFYING ||
+                        supertonicModelStatus.state == VoiceModelState.EXTRACTING ||
+                        supertonicModelStatus.state == VoiceModelState.PREPARING_ENGINE
+                    ) {
+                        if (supertonicModelStatus.state == VoiceModelState.PREPARING_ENGINE) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { supertonicModelStatus.progressPercent / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                            )
+                        }
+                        Text(
+                            text = when (supertonicModelStatus.state) {
+                                VoiceModelState.EXTRACTING -> "${supertonicModelStatus.progressPercent}% (A extrair ficheiros Supertonic 3…)"
+                                VoiceModelState.VERIFYING -> "${supertonicModelStatus.progressPercent}% (A verificar integridade…)"
+                                VoiceModelState.PREPARING_ENGINE -> "A preparar motor Supertonic 3…"
+                                else -> "${supertonicModelStatus.progressPercent}% (${VoiceModelManager.formatMb(supertonicModelStatus.downloadedBytes)} / ${VoiceModelManager.formatMb(supertonicModelStatus.totalBytes)})"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!supertonicModelStatus.sha256.isNullOrBlank()) {
+                        Text(
+                            text = "SHA-256 (local): ${supertonicModelStatus.sha256.take(24)}…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (supertonicModelStatus.extractedReady) {
+                        Text(
+                            text = "7/7 ficheiros verificados: 4 ONNX INT8, tts.json, unicode_indexer.bin e voice.bin (M1–M5).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else if (supertonicModelStatus.missingAssets.isNotEmpty() && supertonicModelStatus.state == VoiceModelState.ARCHIVE_ONLY) {
+                        Text(
+                            text = "Arquivo preservado. Falta extrair: ${supertonicModelStatus.missingAssets.joinToString(", ")}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!supertonicModelStatus.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = supertonicModelStatus.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        text = supertonicModelStatus.nativeRuntimeNote.ifBlank { supertonicModelStatus.spec.notes },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val supertonicBusy = supertonicModelStatus.state == VoiceModelState.DOWNLOADING ||
+                        supertonicModelStatus.state == VoiceModelState.VERIFYING ||
+                        supertonicModelStatus.state == VoiceModelState.EXTRACTING ||
+                        supertonicModelStatus.state == VoiceModelState.PREPARING_ENGINE
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (supertonicModelStatus.state) {
+                            VoiceModelState.DOWNLOADING,
+                            VoiceModelState.VERIFYING,
+                            VoiceModelState.EXTRACTING,
+                            VoiceModelState.PREPARING_ENGINE -> {
+                                OutlinedButton(
+                                    onClick = onCancelDownload,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("supertonic_cancel_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.Stop, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Cancelar")
+                                }
+                            }
+                            VoiceModelState.ARCHIVE_ONLY -> {
+                                Button(
+                                    onClick = onStartSupertonicDownload,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("supertonic_extract_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Extrair Supertonic 3")
+                                }
+                                OutlinedButton(
+                                    onClick = { showDeleteSupertonicConfirm = true },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("supertonic_delete_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "Apagar Supertonic 3")
+                                }
+                            }
+                            VoiceModelState.READY, VoiceModelState.PLAYING -> {
+                                OutlinedButton(
+                                    onClick = { showDeleteSupertonicConfirm = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("supertonic_delete_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Apagar Supertonic 3")
+                                }
+                            }
+                            VoiceModelState.NOT_INSTALLED, VoiceModelState.ERROR -> {
+                                Button(
+                                    onClick = onStartSupertonicDownload,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("supertonic_download_button"),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Filled.Download, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (supertonicModelStatus.state == VoiceModelState.ERROR) "Tentar novamente" else "Instalar Supertonic 3")
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onVerifySupertonicModel,
+                            enabled = !supertonicBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("supertonic_verify_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Filled.Verified, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verificar")
+                        }
+                        OutlinedButton(
+                            onClick = onRepairSupertonicModel,
+                            enabled = !supertonicBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("supertonic_repair_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Filled.Build, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reparar")
                         }
                     }
                 }

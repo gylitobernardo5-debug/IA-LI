@@ -13,7 +13,8 @@ data class ConversationContext(
     val lastSearchQuery: String? = null,
     val lastCommandText: String? = null,
     val previousAppPackage: String? = null,
-    val previousCommandText: String? = null
+    val previousCommandText: String? = null,
+    val awaitingMusicArtist: Boolean = false
 ) {
     fun withApp(label: String?, packageName: String?): ConversationContext {
         if (label.isNullOrBlank() && packageName.isNullOrBlank()) return this
@@ -35,9 +36,13 @@ data class ConversationContext(
         return copy(
             lastMusicQuery = clean,
             lastArtist = artist?.takeIf { it.isNotBlank() } ?: lastArtist,
-            lastSong = song?.takeIf { it.isNotBlank() } ?: lastSong
+            lastSong = song?.takeIf { it.isNotBlank() } ?: lastSong,
+            awaitingMusicArtist = false
         )
     }
+
+    fun withAwaitingMusicArtist(awaiting: Boolean): ConversationContext =
+        copy(awaitingMusicArtist = awaiting)
 
     fun withSearch(query: String): ConversationContext {
         val clean = query.trim()

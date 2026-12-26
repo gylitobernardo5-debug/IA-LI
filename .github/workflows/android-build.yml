@@ -165,15 +165,18 @@ jobs:
               e_machine = struct.unpack_from("<H", so_bytes, 18)[0]
               if ei_class != 1 or e_machine != 40:
                   sys.exit(f"ERROR: Wrong ELF architecture for armeabi-v7a (class={ei_class*32}-bit, e_machine={e_machine})")
-              for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+              for marker in (b"espeak-ng-data", b"phontab", b"pt_dict", b"supertonic", b"vector_estimator", b"unicode_indexer"):
                   if marker not in so_bytes:
-                      sys.exit(f"ERROR: Missing espeak-ng marker {marker!r} inside AAR armeabi-v7a libsherpa-onnx-jni.so!")
+                      sys.exit(f"ERROR: Missing required marker {marker!r} inside AAR armeabi-v7a libsherpa-onnx-jni.so!")
               if b"phoneme_codepoints is empty" in so_bytes:
                   sys.exit("ERROR: Regression — AAR libsherpa-onnx-jni.so lacks built-in espeak-ng frontend (v2.0.x bug)!")
               with zipfile.ZipFile(io.BytesIO(z.read("classes.jar")), "r") as jz:
-                  if "com/k2fsa/sherpa/onnx/OfflineTts.class" not in jz.namelist():
+                  jnames = set(jz.namelist())
+                  if "com/k2fsa/sherpa/onnx/OfflineTts.class" not in jnames:
                       sys.exit("ERROR: OfflineTts.class missing inside AAR classes.jar!")
-              print(f"OK: AAR verified (armeabi-v7a libsherpa-onnx-jni.so={len(so_bytes)} bytes, ELF32 EM_ARM, espeak-ng/pt_dict present, OfflineTts.class present).")
+                  if "com/k2fsa/sherpa/onnx/OfflineTtsSupertonicModelConfig.class" not in jnames:
+                      sys.exit("ERROR: OfflineTtsSupertonicModelConfig.class missing inside AAR classes.jar!")
+              print(f"OK: AAR verified (armeabi-v7a libsherpa-onnx-jni.so={len(so_bytes)} bytes, ELF32 EM_ARM, espeak-ng/pt_dict + supertonic present, OfflineTts + SupertonicModelConfig present).")
           PY
 
       - name: 6. Prepare environment, keystore & choose working Gradle
@@ -247,8 +250,9 @@ jobs:
           grep -q 'armeabi-v7a' app/build.gradle.kts
           grep -q 'sherpa-onnx-static-link-onnxruntime-1.13.8.aar' app/build.gradle.kts
           grep -q 'vits-piper-pt_PT-tugao-medium' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
+          grep -q 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
           grep -q 'IA GG' app/src/main/res/values/strings.xml
-          echo "OK: Project config, armeabi-v7a filters, sherpa-onnx 1.13.8 AAR & Tugao catalog verified."
+          echo "OK: Project config, armeabi-v7a filters, sherpa-onnx 1.13.8 AAR, Tugao & Supertonic 3 catalog verified."
 
       - name: 8. Build Debug APK with multi-strategy resilience
         id: build_debug
@@ -440,14 +444,14 @@ jobs:
                       if missing_deps:
                           sys.exit(f"ERROR: Missing DT_NEEDED dependencies for lib/{abi}/{lib_name}: {missing_deps}")
                       if lib_name == "libsherpa-onnx-jni.so" and abi == "armeabi-v7a":
-                          for marker in (b"espeak-ng-data", b"phontab", b"pt_dict"):
+                          for marker in (b"espeak-ng-data", b"phontab", b"pt_dict", b"supertonic", b"vector_estimator", b"unicode_indexer"):
                               if marker not in raw:
-                                  sys.exit(f"ERROR: Missing espeak-ng marker {marker!r} inside APK lib/{abi}/{lib_name}!")
+                                  sys.exit(f"ERROR: Missing marker {marker!r} inside APK lib/{abi}/{lib_name}!")
                           if b"phoneme_codepoints is empty" in raw:
                               sys.exit(f"ERROR: Regression — APK lib/{abi}/{lib_name} lacks built-in espeak-ng frontend!")
-                          print(f"  VERIFIED espeak-ng/phontab/pt_dict inside lib/{abi}/{lib_name}")
+                          print(f"  VERIFIED espeak-ng/phontab/pt_dict + supertonic inside lib/{abi}/{lib_name}")
                       print(f"  VERIFIED lib/{abi}/{lib_name}: {len(raw)} bytes, ELF{ei_class*32} machine={e_machine}, DT_NEEDED={needed}")
-          print("STRICT NATIVE LIBRARY & ESPEAK-NG CHECK PASSED (note: real audio playback must be tested on the Itel A50 device).")
+          print("STRICT NATIVE LIBRARY, ESPEAK-NG & SUPERTONIC CHECK PASSED (note: real audio playback must be tested on the Itel A50 device).")
           PY
           APK_BYTES=$(stat -c%s dist-apk/IA-GG-debug.apk)
           APK_SHA256=$(sha256sum dist-apk/IA-GG-debug.apk | awk '{print $1}')
@@ -623,10 +627,10 @@ jobs:
             echo "| Etapa | Resultado |"
             echo "| :--- | :--- |"
             echo "| sherpa-onnx AAR | v${SHERPA_ONNX_VERSION} (espeak-ng + SHA-256 verificado) |"
-            echo "| Debug APK + armeabi-v7a + ELF + espeak-ng | $DEBUG_TXT |"
+            echo "| Debug APK + armeabi-v7a + ELF + espeak-ng + supertonic | $DEBUG_TXT |"
             echo "| SHA-256 Debug APK | \`${APK_SHA256:-n/a}\` |"
             echo "| Testes Unitarios / Robolectric | $TEST_TXT |"
             echo "| Release APK Assinado | $REL_TXT |"
             echo ""
-            echo "> **Nota honesta:** A presenca, compatibilidade ELF32 e simbolos espeak-ng/pt_dict no APK foram verificados no CI. A validacao real do audio neural Tugao e ausencia de ANR tem de ser feita no Itel A50."
+            echo "> **Nota honesta:** A presenca, compatibilidade ELF32 e simbolos espeak-ng/pt_dict e supertonic no APK foram verificados no CI. A validacao real do audio neural (Tugao e Supertonic 3 INT8), RAM/velocidade e ausencia de ANR tem de ser feita no Itel A50."
           } >> "$GITHUB_STEP_SUMMARY"

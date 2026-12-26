@@ -18,6 +18,9 @@ import com.example.iaii.storage.ErrorLogEntity
 import com.example.iaii.storage.PreferencesRepository
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 interface AiRepository {
     suspend fun planCommand(
@@ -60,6 +63,16 @@ data class RoutingCandidate(
     val latencyMs: Long
 )
 
+data class AiAttemptRecord(
+    val engineName: String,
+    val modelId: String,
+    val status: String,
+    val latencyMs: Long,
+    val fallbackUsed: Boolean,
+    val errorSummary: String = "",
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
 /**
  * Orquestra múltiplos motores de IA e seleção inteligente automática de modelos
  * efetivamente FUNCIONAIS (evita modelos indisponíveis, incompatíveis ou em quota esgotada).
@@ -69,6 +82,13 @@ class AiOrchestrator(
     private val preferencesRepository: PreferencesRepository,
     private val errorLogDao: ErrorLogDao? = null
 ) : AiRepository {
+
+    private val _attemptHistory = MutableStateFlow<List<AiAttemptRecord>>(emptyList())
+    val attemptHistory: StateFlow<List<AiAttemptRecord>> = _attemptHistory.asStateFlow()
+
+    private fun recordAttempt(record: AiAttemptRecord) {
+        _attemptHistory.value = (listOf(record) + _attemptHistory.value).take(MAX_ATTEMPT_HISTORY)
+    }
 
     override suspend fun planCommand(
         command: String,
@@ -125,6 +145,7 @@ class AiOrchestrator(
         )
 
         for ((index, candidate) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
             val config = candidate.config.copy(selectedModel = candidate.modelId)
             val provider = engineRegistry.providerFor(config.type)
             val apiKey = if (config.type.requiresUserKey) engineRegistry.getApiKey(config.id) else ""
@@ -134,7 +155,17 @@ class AiOrchestrator(
                 continue
             }
 
-            when (val result = provider.complete(config, apiKey, systemPrompt, userPrompt)) {
+            var result = provider.complete(config, apiKey, systemPrompt, userPrompt)
+            // Retry único apenas para falha transitória de rede/timeout (nunca para quota ou chave inválida)
+            if (result is EngineCompletionResult.Failure &&
+                result.healthStatus == ModelHealthStatus.UNAVAILABLE &&
+                (result.httpCode == 0 || result.httpCode >= 500)
+            ) {
+                currentCoroutineContext().ensureActive()
+                result = provider.complete(config, apiKey, systemPrompt, userPrompt)
+            }
+
+            when (result) {
                 is EngineCompletionResult.Success -> {
                     when (val parsed = ActionPlanParser.parse(result.rawText)) {
                         is PlanParseResult.Valid -> {
@@ -159,6 +190,15 @@ class AiOrchestrator(
                                 engineName = result.engineName,
                                 modelUsed = result.modelUsed
                             )
+                            recordAttempt(
+                                AiAttemptRecord(
+                                    engineName = result.engineName,
+                                    modelId = result.modelUsed,
+                                    status = "OK",
+                                    latencyMs = result.latencyMs,
+                                    fallbackUsed = index > 0
+                                )
+                            )
                             attempts.add("${config.displayName}/${result.modelUsed}: OK (${result.latencyMs}ms)")
                             return AiPlanOutcome.Success(
                                 plan = enriched,
@@ -169,13 +209,34 @@ class AiOrchestrator(
                         is PlanParseResult.Invalid -> {
                             lastError = "${config.displayName}/${config.selectedModel}: ${parsed.reason}"
                             attempts.add(lastError)
+                            recordAttempt(
+                                AiAttemptRecord(
+                                    engineName = config.displayName,
+                                    modelId = config.selectedModel,
+                                    status = "INVALID_SCHEMA",
+                                    latencyMs = result.latencyMs,
+                                    fallbackUsed = index > 0,
+                                    errorSummary = parsed.reason.take(120)
+                                )
+                            )
                             logError("AI/${config.id}", lastError, "INVALID_SCHEMA")
                         }
                     }
                 }
                 is EngineCompletionResult.Failure -> {
+                    val safeMsg = result.message.take(120)
                     lastError = "${config.displayName}/${config.selectedModel}: ${result.message}"
                     attempts.add(lastError)
+                    recordAttempt(
+                        AiAttemptRecord(
+                            engineName = config.displayName,
+                            modelId = config.selectedModel,
+                            status = result.healthStatus.name,
+                            latencyMs = 0L,
+                            fallbackUsed = index > 0,
+                            errorSummary = safeMsg
+                        )
+                    )
                     val cooldown = if (result.healthStatus == ModelHealthStatus.QUOTA_EXHAUSTED) {
                         now + RATE_LIMIT_COOLDOWN_MS
                     } else if (result.healthStatus == ModelHealthStatus.UNAVAILABLE) {
@@ -457,5 +518,6 @@ class AiOrchestrator(
     companion object {
         const val RATE_LIMIT_COOLDOWN_MS = 60_000L
         const val UNAVAILABLE_COOLDOWN_MS = 30_000L
+        private const val MAX_ATTEMPT_HISTORY = 25
     }
 }

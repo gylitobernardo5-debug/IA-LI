@@ -2,6 +2,8 @@ package com.example.iaii.voice
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -12,14 +14,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 data class NativeVoiceOption(
     val name: String,
@@ -53,6 +59,7 @@ class SpeechOutputManager(
     private var mediaPlayer: MediaPlayer? = null
     private var currentAudioFile: File? = null
     private var speakJob: Job? = null
+    private val speechGenerationId = AtomicLong(0L)
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -234,12 +241,19 @@ class SpeechOutputManager(
             return
         }
 
-        // 3) Modo neural offline (Tugão / sherpa-onnx v1.13.8) — extrai se necessário e gera áudio NOVO fora da UI thread
+        // 3) Modo neural offline (Supertonic 3 INT8 ou Tugão via sherpa-onnx v1.13.8)
         if (preferredMode == "neural_offline") {
             val engine = piperEngine
             val manager = voiceModelManager
             if (engine != null && manager != null) {
-                speakViaNeuralOffline(clean, engine, manager, settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE)
+                speakViaNeuralOffline(
+                    clean = clean,
+                    engine = engine,
+                    manager = manager,
+                    speechRate = settings?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE,
+                    preferredModelId = settings?.voiceNeuralModelId ?: VoiceModelCatalog.TUGAO_MODEL_ID,
+                    supertonicSpeakerId = settings?.voiceSupertonicSpeakerId ?: 5
+                )
                 return
             }
         }
@@ -255,6 +269,31 @@ class SpeechOutputManager(
         speakNativeInternal(clean)
     }
 
+    /**
+     * Permite ouvir uma amostra real de um modelo neural (Supertonic M1–M5 ou Tugão) antes de escolher.
+     */
+    fun previewVoiceStyle(
+        modelId: String,
+        supertonicSpeakerId: Int = 5,
+        sampleText: String = DEFAULT_TEST_PHRASE
+    ) {
+        val engine = piperEngine
+        val manager = voiceModelManager
+        if (engine == null || manager == null) {
+            speak(sampleText)
+            return
+        }
+        val speechRate = preferencesRepository?.settings?.value?.voiceSpeechRate ?: DEFAULT_SPEECH_RATE
+        speakViaNeuralOffline(
+            clean = sampleText.trim().ifBlank { DEFAULT_TEST_PHRASE },
+            engine = engine,
+            manager = manager,
+            speechRate = speechRate,
+            preferredModelId = modelId,
+            supertonicSpeakerId = supertonicSpeakerId
+        )
+    }
+
     fun speakTestPhrase(phrase: String = DEFAULT_TEST_PHRASE) {
         val clean = phrase.trim().ifBlank { DEFAULT_TEST_PHRASE }
         speak(clean)
@@ -266,70 +305,266 @@ class SpeechOutputManager(
                 voiceSpeechRate = DEFAULT_SPEECH_RATE,
                 voicePitch = DEFAULT_PITCH,
                 voiceSelectedNativeName = "",
-                voicePreferredMode = "neural_offline"
+                voicePreferredMode = "neural_offline",
+                voiceNeuralModelId = VoiceModelCatalog.TUGAO_MODEL_ID,
+                voiceSupertonicSpeakerId = 5
             )
         }
         tts?.let { applySelectedNativeVoiceAndTuning(it) }
+    }
+
+    private fun checkMediaVolumeAndRouteHint(): String {
+        return runCatching {
+            val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return ""
+            val vol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val route = readBestAudioRouteLabel(audioMgr)
+            if (vol == 0) {
+                "Volume de multimédia no zero ($route)."
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+    }
+
+    private fun readBestAudioRouteLabel(audioMgr: AudioManager): String {
+        val outputs = runCatching { audioMgr.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull().orEmpty()
+        return when {
+            outputs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            } -> "Bluetooth"
+            outputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            } -> "Auriculares"
+            else -> "Altifalante"
+        }
     }
 
     private fun speakViaNeuralOffline(
         clean: String,
         engine: PiperSherpaEngine,
         manager: VoiceModelManager,
-        speechRate: Float
+        speechRate: Float,
+        preferredModelId: String = VoiceModelCatalog.TUGAO_MODEL_ID,
+        supertonicSpeakerId: Int = 5
     ) {
+        val genId = speechGenerationId.incrementAndGet()
         speakJob?.cancel()
         stopAudioOnly()
+
+        val volWarning = checkMediaVolumeAndRouteHint()
+        if (volWarning.isNotBlank()) {
+            onSpeechError?.invoke(volWarning)
+        }
+
+        val segments = splitIntoSpeechSegments(clean, maxCharsPerSegment = 180)
+        if (segments.isEmpty()) return
+
         speakJob = scope.launch {
-            _activeEngineLabel.value = "A preparar Tugão Neural (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})…"
+            val trySupertonic = preferredModelId == VoiceModelCatalog.SUPERTONIC_MODEL_ID
+            val specLabel = if (trySupertonic) {
+                val preset = VoiceModelCatalog.supertonicMaleVoices.firstOrNull { it.speakerId == supertonicSpeakerId }
+                "Supertonic 3 ${preset?.code ?: "M1"}"
+            } else {
+                "Tugão Neural"
+            }
+
+            _activeEngineLabel.value = "A preparar $specLabel (sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})…"
             manager.setStatePreparingEngine()
             notifySpeaking(true, clean)
 
-            val result: Result<File> = withTimeoutOrNull(NEURAL_SYNTH_TIMEOUT_MS) {
-                withContext(Dispatchers.IO) {
-                    val modelDir = manager.getModelDirectory()
-                    val nativeStatus = engine.checkNativeLibrary()
-                    if (nativeStatus is PiperRuntimeStatus.Unavailable) {
-                        return@withContext Result.failure(IllegalStateException(nativeStatus.reason))
-                    }
-
-                    // Se o arquivo .tar.bz2 já foi descarregado, preserva-o e extrai por blocos em background
-                    val assets = PiperSherpaEngine.findModelAssets(modelDir)
-                    if (!assets.allReady) {
-                        val extracted = manager.ensureExtracted()
-                        if (extracted.isFailure) {
-                            return@withContext Result.failure(
-                                extracted.exceptionOrNull()
-                                    ?: IllegalStateException("Modelo Tugão ainda não está instalado nem extraído.")
+            suspend fun synthesizeSegment(segText: String, modelId: String): Result<File> {
+                return withTimeoutOrNull(NEURAL_SYNTH_TIMEOUT_MS) {
+                    withContext(Dispatchers.IO) {
+                        val nativeStatus = engine.checkNativeLibrary()
+                        if (nativeStatus is PiperRuntimeStatus.Unavailable) {
+                            return@withContext Result.failure(IllegalStateException(nativeStatus.reason))
+                        }
+                        if (modelId == VoiceModelCatalog.SUPERTONIC_MODEL_ID) {
+                            val stSpec = VoiceModelCatalog.supertonicModel
+                            val stDir = manager.getModelDirectory(stSpec)
+                            if (!PiperSherpaEngine.findSupertonicAssets(stDir).allReady) {
+                                val ext = manager.ensureExtracted(stSpec)
+                                if (ext.isFailure) {
+                                    return@withContext Result.failure(
+                                        ext.exceptionOrNull()
+                                            ?: IllegalStateException("Supertonic 3 ainda não está instalado.")
+                                    )
+                                }
+                            }
+                            val outFile = File(appContext.cacheDir, "iaii_st3_${genId}_${System.nanoTime()}.wav")
+                            engine.synthesizeSupertonicToWavOrFail(
+                                text = segText,
+                                modelDir = stDir,
+                                speakerId = supertonicSpeakerId,
+                                speechRate = speechRate,
+                                outputFile = outFile
+                            )
+                        } else {
+                            val tgDir = manager.getModelDirectory(VoiceModelCatalog.defaultModel)
+                            if (!PiperSherpaEngine.findModelAssets(tgDir).allReady) {
+                                val ext = manager.ensureExtracted(VoiceModelCatalog.defaultModel)
+                                if (ext.isFailure) {
+                                    return@withContext Result.failure(
+                                        ext.exceptionOrNull()
+                                            ?: IllegalStateException("Modelo Tugão ainda não está instalado nem extraído.")
+                                    )
+                                }
+                            }
+                            val outFile = File(appContext.cacheDir, "iaii_tugao_${genId}_${System.nanoTime()}.wav")
+                            engine.synthesizeToWavOrFail(
+                                text = segText,
+                                modelDir = tgDir,
+                                speechRate = speechRate,
+                                outputFile = outFile
                             )
                         }
                     }
+                } ?: Result.failure(
+                    IllegalStateException("Tempo limite excedido (${NEURAL_SYNTH_TIMEOUT_MS / 1000}s) no motor neural.")
+                )
+            }
 
-                    manager.setStatePreparingEngine()
-                    val outFile = File(appContext.cacheDir, "iaii_tugao_${System.currentTimeMillis()}.wav")
-                    engine.synthesizeToWavOrFail(
-                        text = clean,
-                        modelDir = modelDir,
-                        speechRate = speechRate,
-                        outputFile = outFile
-                    )
-                }
-            } ?: Result.failure(
-                IllegalStateException("Tempo limite excedido (${NEURAL_SYNTH_TIMEOUT_MS / 1000}s) ao preparar/sintetizar no motor neural. Interface recuperada.")
-            )
+            // Pipeline ordenado com fallback honesto: Supertonic 3 -> Tugão -> Android TTS Masculino
+            var activeModelId = preferredModelId
+            var firstRes = synthesizeSegment(segments[0], activeModelId)
+            if (firstRes.isFailure && trySupertonic) {
+                val superErr = firstRes.exceptionOrNull()?.message.orEmpty()
+                activeModelId = VoiceModelCatalog.TUGAO_MODEL_ID
+                _fallbackNotice.value = "Supertonic 3 indisponível ($superErr). A usar Tugão como alternativa."
+                firstRes = synthesizeSegment(segments[0], activeModelId)
+            }
 
-            result.onSuccess { wav ->
-                _fallbackNotice.value = null
-                _activeEngineLabel.value = "Neural Offline (Tugão • sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})"
-                playAudioAsync(wav, clean, isNeural = true)
-            }.onFailure { err ->
-                val exactError = err.message ?: "Erro desconhecido no motor neural offline."
+            if (speechGenerationId.get() != genId) {
+                firstRes.getOrNull()?.delete()
+                return@launch
+            }
+
+            val firstWav = firstRes.getOrNull()
+            if (firstWav == null) {
+                val exactError = firstRes.exceptionOrNull()?.message ?: "Erro desconhecido no motor neural offline."
                 _fallbackNotice.value = "$exactError A usar Android TTS Masculino como alternativa."
                 _activeEngineLabel.value = "Android TTS Masculino (alternativa)"
                 manager.setStateFailure(exactError)
                 onSpeechError?.invoke("Motor neural indisponível: $exactError")
                 speakNativeInternal(clean)
+                return@launch
             }
+
+            val activeLabel = if (activeModelId == VoiceModelCatalog.SUPERTONIC_MODEL_ID) {
+                val preset = VoiceModelCatalog.supertonicMaleVoices.firstOrNull { it.speakerId == supertonicSpeakerId }
+                "Neural Offline (Supertonic 3 ${preset?.code ?: "M1"})"
+            } else {
+                "Neural Offline (Tugão • sherpa-onnx ${VoiceModelCatalog.SHERPA_ONNX_VERSION})"
+            }
+            if (activeModelId == preferredModelId) {
+                _fallbackNotice.value = null
+            }
+            _activeEngineLabel.value = activeLabel
+
+            // Reprodução progressiva ordenada: enquanto segmento i toca, sintetiza segmento i+1 em fundo
+            var currentWav: File? = firstWav
+            for (idx in segments.indices) {
+                if (speechGenerationId.get() != genId) {
+                    currentWav?.delete()
+                    return@launch
+                }
+                val wavToPlay = currentWav ?: break
+                val nextDeferred = if (idx + 1 < segments.size) {
+                    scope.async(Dispatchers.IO) {
+                        if (speechGenerationId.get() != genId) null
+                        else synthesizeSegment(segments[idx + 1], activeModelId).getOrNull()
+                    }
+                } else {
+                    null
+                }
+
+                val isLast = idx == segments.lastIndex
+                playAudioBlocking(wavToPlay, segments[idx], isNeural = true, clearSpeakingOnEnd = isLast)
+                currentWav = nextDeferred?.await()
+            }
+            if (speechGenerationId.get() == genId) {
+                voiceModelManager?.setStatePlaying(false)
+                notifySpeaking(false, "")
+            }
+        }
+    }
+
+    private suspend fun playAudioBlocking(
+        file: File,
+        utteranceText: String,
+        isNeural: Boolean,
+        clearSpeakingOnEnd: Boolean
+    ) = suspendCancellableCoroutine { cont ->
+        try {
+            currentAudioFile = file
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                setOnPreparedListener { mp ->
+                    if (!cont.isActive) {
+                        releasePlayer()
+                        return@setOnPreparedListener
+                    }
+                    try {
+                        if (isNeural) {
+                            piperEngine?.markAudioPlaybackVerified()
+                            voiceModelManager?.setStatePlaying(true)
+                        }
+                        notifySpeaking(true, utteranceText)
+                        mp.start()
+                    } catch (e: Exception) {
+                        val err = "Erro ao iniciar reprodução: ${e.localizedMessage ?: "desconhecido"}"
+                        if (isNeural) {
+                            piperEngine?.recordPlaybackError(err)
+                            voiceModelManager?.setStateFailure(err)
+                        }
+                        releasePlayer()
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+                setOnCompletionListener {
+                    releasePlayer()
+                    if (clearSpeakingOnEnd) {
+                        if (isNeural) voiceModelManager?.setStatePlaying(false)
+                        notifySpeaking(false, "")
+                    }
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                setOnErrorListener { _, what, extra ->
+                    val err = "Falha no leitor de áudio (what=$what, extra=$extra)."
+                    if (isNeural) {
+                        piperEngine?.recordPlaybackError(err)
+                        voiceModelManager?.setStateFailure(err)
+                    }
+                    releasePlayer()
+                    onSpeechError?.invoke("Não foi possível reproduzir o áudio da voz ($what/$extra).")
+                    if (cont.isActive) cont.resume(Unit)
+                    true
+                }
+                prepareAsync()
+            }
+            mediaPlayer = player
+            cont.invokeOnCancellation {
+                releasePlayer()
+            }
+        } catch (e: Exception) {
+            val err = "Erro no leitor de voz: ${e.localizedMessage ?: "formato inválido"}"
+            if (isNeural) {
+                piperEngine?.recordPlaybackError(err)
+                voiceModelManager?.setStateFailure(err)
+            }
+            releasePlayer()
+            onSpeechError?.invoke(err)
+            if (cont.isActive) cont.resume(Unit)
         }
     }
 
@@ -543,6 +778,7 @@ class SpeechOutputManager(
     }
 
     fun stop() {
+        speechGenerationId.incrementAndGet()
         speakJob?.cancel()
         speakJob = null
         stopAudioOnly()
@@ -610,6 +846,39 @@ class SpeechOutputManager(
                 .any { lower.contains(it) } &&
                 !listOf("female", "femin", "woman", "mulher", "maria", "ines", "joana", "sofia", "ptf", "sfa")
                     .any { lower.contains(it) }
+        }
+
+        /**
+         * Divide texto em frases/segmentos curtos e ordenados para síntese progressiva de baixa latência,
+         * sem cortar palavras a meio nem misturar respostas.
+         */
+        fun splitIntoSpeechSegments(raw: String, maxCharsPerSegment: Int = 180): List<String> {
+            val clean = raw.trim().replace(Regex("""\s+"""), " ")
+            if (clean.isEmpty()) return emptyList()
+            val safeMax = maxCharsPerSegment.coerceAtLeast(40)
+            val sentenceParts = clean.split(Regex("""(?<=[.!?…;:])\s+"""))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            val output = mutableListOf<String>()
+            for (sentence in sentenceParts) {
+                if (sentence.length <= safeMax) {
+                    output.add(sentence)
+                } else {
+                    val words = sentence.split(' ')
+                    var buffer = StringBuilder()
+                    for (word in words) {
+                        if (buffer.isNotEmpty() && buffer.length + 1 + word.length > safeMax) {
+                            output.add(buffer.toString())
+                            buffer = StringBuilder()
+                        }
+                        if (buffer.isNotEmpty()) buffer.append(' ')
+                        buffer.append(word)
+                    }
+                    if (buffer.isNotEmpty()) output.add(buffer.toString())
+                }
+            }
+            return output
         }
 
         fun pickBestMalePortugueseVoice(voices: List<Voice>): Voice? {

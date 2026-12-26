@@ -17,7 +17,8 @@ sealed interface NavigationDecision {
  * e transição sistemática entre separadores.
  */
 class SmartNavigator(
-    private val maxSteps: Int = 8
+    private val maxSteps: Int = 8,
+    private val preferredSelectors: List<String> = emptyList()
 ) {
     private val visitedFingerprints = mutableSetOf<String>()
     private val visitedTabs = mutableSetOf<String>()
@@ -35,8 +36,9 @@ class SmartNavigator(
             return NavigationDecision.Exhausted("Objetivo de navegação vazio.")
         }
 
-        // 1. Verificar se o elemento já está visível no ecrã atual
+        // 1. Verificar primeiro se o elemento já está visível no ecrã atual (dando prioridade à memória aprendida)
         val matched = findBestMatchingElement(snapshot, normalizedGoal)
+            ?: findPreferredLearnedElement(snapshot, normalizedGoal)
         if (matched != null) {
             return NavigationDecision.Found(matched)
         }
@@ -119,5 +121,27 @@ class SmartNavigator(
             }
         }
         return best?.first
+    }
+
+    private fun findPreferredLearnedElement(
+        snapshot: ScreenSnapshot,
+        normalizedGoal: String
+    ): ScreenElement? {
+        if (preferredSelectors.isEmpty()) return null
+        val goalTokens = normalizedGoal.split(" ").filter { it.length >= 3 }
+        for (selector in preferredSelectors) {
+            val normSel = SafetyPolicy.normalize(selector)
+            if (normSel.isBlank()) continue
+            val relevantToGoal = normSel == normalizedGoal ||
+                normSel.contains(normalizedGoal) ||
+                goalTokens.any { normSel.contains(it) }
+            if (!relevantToGoal) continue
+            val hit = snapshot.elements.firstOrNull { el ->
+                val label = SafetyPolicy.normalize(el.displayLabel)
+                el.isClickable && label.isNotBlank() && (label == normSel || label.contains(normSel))
+            }
+            if (hit != null) return hit
+        }
+        return null
     }
 }

@@ -9,6 +9,8 @@ enum class RiskCategory(val labelPt: String) {
     DELETE("Eliminação de dados"),
     PUBLISH("Publicação de conteúdo"),
     SEND_MESSAGE("Envio de mensagem"),
+    DATA_SHARING("Partilha de dados pessoais"),
+    PERMISSION_SECURITY("Alteração de segurança ou permissão"),
     IRREVERSIBLE("Operação irreversível"),
     SECURITY_BYPASS("Bloqueio de segurança / autenticação")
 }
@@ -61,6 +63,19 @@ object SafetyPolicy {
     private val sendMessageTerms = listOf(
         "enviar", "send", "mandar mensagem", "enviar mensagem", "enviar email",
         "mandar email", "responder", "confirmar envio", "encaminhar", "forward"
+    )
+
+    private val dataSharingTerms = listOf(
+        "partilha dados pessoais", "partilhar dados pessoais", "enviar dados pessoais",
+        "enviar documentos", "partilhar contacto", "share personal data", "send id",
+        "enviar bi", "numero de conta", "dados bancarios"
+    )
+
+    private val permissionSecurityTerms = listOf(
+        "conceder permissao", "alterar seguranca", "alterar palavra passe",
+        "mudar senha", "desativar antivirus", "desativar protecao",
+        "fontes desconhecidas", "unknown sources", "developer options",
+        "opcoes de programador", "admin do dispositivo", "device admin"
     )
 
     private val irreversibleTerms = listOf(
@@ -124,6 +139,18 @@ object SafetyPolicy {
                 requiresConfirmation = true,
                 category = RiskCategory.DELETE,
                 reason = "Esta ação pode apagar ou desinstalar dados. Confirma antes de prosseguir."
+            )
+            dataSharingTerms.any { focus.contains(it) } -> SafetyAssessment(
+                allowed = true,
+                requiresConfirmation = true,
+                category = RiskCategory.DATA_SHARING,
+                reason = "Esta ação envolve partilha de dados pessoais. Confirma antes de prosseguir."
+            )
+            permissionSecurityTerms.any { focus.contains(it) } -> SafetyAssessment(
+                allowed = true,
+                requiresConfirmation = true,
+                category = RiskCategory.PERMISSION_SECURITY,
+                reason = "Esta ação altera definições de segurança ou permissões. Confirma antes de prosseguir."
             )
             irreversibleTerms.any { containsTerm(focus, it) } && normalizedAction != "open_app" -> SafetyAssessment(
                 allowed = true,

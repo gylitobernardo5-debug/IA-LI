@@ -32,11 +32,15 @@ sealed interface ResolvedIntent {
     data object FacebookLikeVisible : ResolvedIntent
     data class ContinuousVideo(val mode: String, val intervalMs: Long) : ResolvedIntent
     data class SettingsUninstallApp(val appName: String) : ResolvedIntent
+    data object AskMusicArtist : ResolvedIntent
     data class PlayMusicSmart(
         val query: String,
         val source: String = "auto", // "auto", "local", "youtube"
-        val artistHint: String = ""
+        val artistHint: String = "",
+        val ackPhrase: String = ""
     ) : ResolvedIntent
+    data class SystemSettingToggle(val setting: String, val enable: Boolean) : ResolvedIntent
+    data class SearchLocalFiles(val queryOrExt: String) : ResolvedIntent
     data class MediaControl(val command: String) : ResolvedIntent // pause, resume, next, previous, stop
     data class VolumeControl(val direction: String) : ResolvedIntent // up, down, mute
     data object RepeatLastAction : ResolvedIntent
@@ -232,10 +236,34 @@ object IntentUnderstanding {
             return ResolvedIntent.ResumeTask
         }
 
+        // 4d. Resposta direta quando a IA GG perguntou "Qual é o cantor que queres ouvir?"
+        if (context.awaitingMusicArtist) {
+            val looksLikeShortArtistAnswer = norm.split(' ').size in 1..4 &&
+                !installVerbs.any { containsWord(norm, it) } &&
+                !openVerbs.any { containsWord(norm, it) } &&
+                !searchVerbs.any { containsWord(norm, it) } &&
+                norm !in setOf("nao", "nada", "esquece", "qualquer", "cancela")
+            if (looksLikeShortArtistAnswer) {
+                val artist = body.trim().trim('.', ',', '!', '?')
+                return ResolvedIntent.PlayMusicSmart(
+                    query = artist,
+                    source = "auto",
+                    artistHint = artist,
+                    ackPhrase = "Ok, relaxa. Eu trato disso."
+                )
+            }
+        }
+
         // 5. Perguntas informativas e conversa normal (NUNCA abrem aplicações!)
         detectInformationalOrSmallTalk(norm, body)?.let { quickReply ->
             return ResolvedIntent.SmallTalkOrQuestion(trimmed, quickReply)
         }
+
+        // 5a. Definições do sistema (ex.: "Abre as definições e liga o Bluetooth", Wi-Fi, modo avião)
+        extractSystemSettingToggle(norm)?.let { return it }
+
+        // 5a2. Procurar ficheiros locais (ex.: "Procura os meus ficheiros PDF")
+        extractLocalFileSearch(norm)?.let { return it }
 
         // 5b. Definições: desinstalar aplicação (SEMPRE exige confirmação antes de executar)
         extractUninstallTarget(body, norm)?.let { appName ->
@@ -298,7 +326,15 @@ object IntentUnderstanding {
             }
         }
 
-        // 9b. Pedidos naturais de música ("quero ouvir o Leviano", "põe uma música", "procura outra música")
+        // 9a. Descobrir aplicação por finalidade na Play Store ("Encontra uma aplicação para editar vídeos")
+        extractFindAppCategory(norm)?.let { categoryQuery ->
+            return ResolvedIntent.PlayStoreInstall(categoryQuery, autoSelectFirst = false)
+        }
+
+        // 9b. Pedidos naturais de música ("quero ouvir uma música" -> pergunta o cantor; "quero ouvir o Leviano" -> toca)
+        if (isGenericMusicRequestWithoutArtist(norm)) {
+            return ResolvedIntent.AskMusicArtist
+        }
         extractNaturalMusicIntent(body, norm, context)?.let { musicIntent ->
             return musicIntent
         }
@@ -505,17 +541,27 @@ object IntentUnderstanding {
             engineName = "Compreensão Natural",
             modelUsed = "workflow-uninstall"
         )
+        ResolvedIntent.AskMusicArtist -> ActionPlan(
+            reply = "Qual é o cantor que queres ouvir?",
+            needsClarification = true,
+            clarificationQuestion = "Qual é o cantor que queres ouvir?",
+            goalCompleted = false,
+            actions = emptyList(),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-music-ask"
+        )
         is ResolvedIntent.PlayMusicSmart -> {
             val cleanQuery = intent.query.trim()
             val reply = when {
+                intent.ackPhrase.isNotBlank() -> intent.ackPhrase
                 intent.source == "local" && cleanQuery.isNotBlank() ->
                     "Vou procurar \"$cleanQuery\" nos teus ficheiros de música."
                 intent.source == "local" ->
                     "Vou procurar músicas guardadas nos teus ficheiros."
                 cleanQuery.isNotBlank() ->
-                    "Vou pôr \"$cleanQuery\" a tocar agora."
+                    "Ok, relaxa. Eu trato disso. Vou pôr \"$cleanQuery\" a tocar agora."
                 else ->
-                    "Vou procurar uma música para ti."
+                    "Qual é o cantor que queres ouvir?"
             }
             ActionPlan(
                 reply = reply,
@@ -534,6 +580,39 @@ object IntentUnderstanding {
                 modelUsed = "workflow-music"
             )
         }
+        is ResolvedIntent.SystemSettingToggle -> ActionPlan(
+            reply = if (intent.enable) {
+                "Vou abrir as definições de ${intent.setting} para o ligar."
+            } else {
+                "Vou abrir as definições de ${intent.setting} para o desligar."
+            },
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(
+                PlannedAction(
+                    action = ActionType.SYSTEM_SETTING_TOGGLE,
+                    target = intent.setting,
+                    direction = if (intent.enable) "on" else "off"
+                )
+            ),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-settings-toggle"
+        )
+        is ResolvedIntent.SearchLocalFiles -> ActionPlan(
+            reply = "Vou procurar os teus ficheiros \"${intent.queryOrExt.uppercase()}\".",
+            needsClarification = false,
+            clarificationQuestion = "",
+            goalCompleted = true,
+            actions = listOf(
+                PlannedAction(
+                    action = ActionType.SEARCH_LOCAL_FILES,
+                    target = intent.queryOrExt
+                )
+            ),
+            engineName = "Compreensão Natural",
+            modelUsed = "workflow-local-files"
+        )
         is ResolvedIntent.MediaControl -> ActionPlan(
             reply = when (intent.command) {
                 "pause" -> "Vou pausar a música."
@@ -907,6 +986,60 @@ object IntentUnderstanding {
         }
         if (resolved.isBlank()) return null
         return ResolvedIntent.PlayMusicSmart(query = resolved, source = "auto", artistHint = resolved)
+    }
+
+    private fun isGenericMusicRequestWithoutArtist(norm: String): Boolean {
+        return norm in setOf(
+            "quero ouvir uma musica", "quero ouvir musica",
+            "toca uma musica", "mete uma musica", "coloca uma musica",
+            "abre uma musica", "ouvir uma musica", "ouvir musica",
+            "quero escutar uma musica", "quero escutar musica"
+        )
+    }
+
+    private fun extractSystemSettingToggle(norm: String): ResolvedIntent.SystemSettingToggle? {
+        val setting = when {
+            norm.contains("bluetooth") -> "bluetooth"
+            norm.contains("wi fi") || norm.contains("wifi") -> "wifi"
+            norm.contains("modo aviao") || norm.contains("airplane") -> "airplane"
+            norm.contains("localizacao") || norm.contains("gps") -> "location"
+            norm.contains("dados moveis") -> "mobile_data"
+            norm.contains("hotspot") || norm.contains("ponto de acesso") -> "hotspot"
+            else -> return null
+        }
+        val turnOff = containsWord(norm, "desliga") || containsWord(norm, "desligar") ||
+            containsWord(norm, "desativa") || containsWord(norm, "desativar")
+        val turnOn = containsWord(norm, "liga") || containsWord(norm, "ligar") ||
+            containsWord(norm, "ativa") || containsWord(norm, "ativar") ||
+            containsWord(norm, "abre") || containsWord(norm, "abrir")
+        if (!turnOn && !turnOff) return null
+        return ResolvedIntent.SystemSettingToggle(setting = setting, enable = !turnOff)
+    }
+
+    private fun extractLocalFileSearch(norm: String): ResolvedIntent.SearchLocalFiles? {
+        val mentionsFiles = norm.contains("ficheiro") || norm.contains("ficheiros") ||
+            norm.contains("arquivo") || norm.contains("arquivos") || norm.contains("documento")
+        val hasSearch = searchVerbs.any { containsWord(norm, it) } || norm.contains("onde estao") || norm.contains("abre os")
+        if (!mentionsFiles || !hasSearch) return null
+        if (norm.contains("musica") || norm.contains("mp3") || norm.contains("audio")) return null
+        return when {
+            norm.contains("pdf") -> ResolvedIntent.SearchLocalFiles("pdf")
+            norm.contains("doc") || norm.contains("word") -> ResolvedIntent.SearchLocalFiles("doc")
+            norm.contains("imagem") || norm.contains("foto") -> ResolvedIntent.SearchLocalFiles("image")
+            norm.contains("video") -> ResolvedIntent.SearchLocalFiles("video")
+            else -> ResolvedIntent.SearchLocalFiles("document")
+        }
+    }
+
+    private fun extractFindAppCategory(norm: String): String? {
+        val hasFind = containsWord(norm, "encontra") || containsWord(norm, "procura") ||
+            containsWord(norm, "busca") || containsWord(norm, "recomenda")
+        val mentionsApp = norm.contains("aplicacao") || norm.contains("app") || norm.contains("aplicativo") || norm.contains("jogo")
+        if (!hasFind || !mentionsApp) return null
+        val regex = Regex("""(?:para|de)\s+([a-z0-9\s]{3,40})$""")
+        val m = regex.find(norm) ?: return null
+        val purpose = m.groupValues[1].trim()
+        return if (purpose.isNotBlank() && !purpose.contains("play store")) purpose else null
     }
 
     private fun containsWord(text: String, word: String): Boolean {
