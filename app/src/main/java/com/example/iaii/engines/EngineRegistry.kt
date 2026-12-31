@@ -23,7 +23,8 @@ class EngineRegistry(
         EngineType.CEREBRAS to OpenAiCompatibleEngine(EngineType.CEREBRAS),
         EngineType.OPENROUTER to OpenAiCompatibleEngine(EngineType.OPENROUTER),
         EngineType.HUGGINGFACE to OpenAiCompatibleEngine(EngineType.HUGGINGFACE),
-        EngineType.CUSTOM_OPENAI to OpenAiCompatibleEngine(EngineType.CUSTOM_OPENAI)
+        EngineType.CUSTOM_OPENAI to OpenAiCompatibleEngine(EngineType.CUSTOM_OPENAI),
+        EngineType.CLOUDFLARE_WORKERS_AI to CloudflareWorkerEngine()
     )
 
     fun providerFor(type: EngineType): AiEngineProvider {
@@ -123,6 +124,9 @@ class EngineRegistry(
                     )
                 )
             }
+            if (existing.none { it.id == CloudflareWorkerEngine.ENGINE_ID || it.engineType == EngineType.CLOUDFLARE_WORKERS_AI.name }) {
+                dao.upsert(defaultCloudflareEntity())
+            }
             return
         }
         val defaults = listOf(
@@ -195,10 +199,26 @@ class EngineRegistry(
                 lastCheckedMs = 0L,
                 cooldownUntilMs = 0L,
                 availableModelsCsv = ""
-            )
+            ),
+            defaultCloudflareEntity()
         )
         dao.upsertAll(defaults)
     }
+
+    private fun defaultCloudflareEntity(): EngineConfigEntity = EngineConfigEntity(
+        id = CloudflareWorkerEngine.ENGINE_ID,
+        displayName = "Cloudflare Workers AI",
+        engineType = EngineType.CLOUDFLARE_WORKERS_AI.name,
+        baseUrl = EngineType.CLOUDFLARE_WORKERS_AI.defaultBaseUrl,
+        selectedModel = EngineType.CLOUDFLARE_WORKERS_AI.defaultModel,
+        enabled = true,
+        priority = 6,
+        lastStatus = "Desligado",
+        lastLatencyMs = 0L,
+        lastCheckedMs = 0L,
+        cooldownUntilMs = 0L,
+        availableModelsCsv = ""
+    )
 
     suspend fun updateConfig(config: EngineConfig) {
         dao.upsert(config.toEntity())
@@ -246,7 +266,7 @@ class EngineRegistry(
             "GEMINI_FIREBASE_PLACEHOLDER" -> EngineType.GOOGLE_GEMINI
             else -> EngineType.entries.firstOrNull { it.name == engineType } ?: EngineType.CUSTOM_OPENAI
         }
-        val hasKey = if (type.requiresUserKey) keyRepository.hasApiKey(id) else false
+        val hasKey = keyRepository.hasApiKey(id)
         return EngineConfig(
             id = id,
             displayName = displayName,

@@ -545,7 +545,8 @@ class ExecutionCoordinator(
             try {
                 // 1) COMPREENSÃO NATURAL DIRETA: conversa normal, escolhas, ambiguidades e workflows multi-passo.
                 commandQueue.setState(AssistantState.UNDERSTANDING)
-                val directIntent = IntentUnderstanding.understand(next.text, conversationContext)
+                val effectiveCommandText = preferencesRepository.resolveCommandCorrection(next.text) ?: next.text
+                val directIntent = IntentUnderstanding.understand(effectiveCommandText, conversationContext)
                 if (directIntent !is ResolvedIntent.RepeatLastAction) {
                     conversationContext = conversationContext.withCommand(next.text)
                 }

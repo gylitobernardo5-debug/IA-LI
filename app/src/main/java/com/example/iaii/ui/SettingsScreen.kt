@@ -76,6 +76,8 @@ fun SettingsScreen(
     onSetPreferredMusicSource: (String) -> Unit = {},
     failureMemories: List<FailureMemoryEntity> = emptyList(),
     onClearFailureMemory: () -> Unit = {},
+    commandCorrectionCount: Int = 0,
+    onClearCommandCorrections: () -> Unit = {},
     onOpenVoiceMotor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -506,6 +508,22 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text("Apagar memória de falhas")
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    text = "Memória de correções de comandos: $commandCorrectionCount registo(s) guardados localmente (sem segredos).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onClearCommandCorrections,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("clear_command_corrections_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Apagar memória de correções")
                 }
             }
         }

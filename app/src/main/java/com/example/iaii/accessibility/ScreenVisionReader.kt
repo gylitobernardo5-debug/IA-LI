@@ -60,7 +60,7 @@ object ScreenVisionReader {
                 EngineType.GOOGLE_GEMINI -> callGeminiVision(engine, model, apiKey, jpegBase64)
                 EngineType.OPENROUTER, EngineType.CUSTOM_OPENAI, EngineType.GROQ, EngineType.HUGGINGFACE ->
                     callOpenAiCompatibleVision(engine, model, apiKey, jpegBase64)
-                EngineType.CEREBRAS -> VisionReadResult.Unavailable(
+                EngineType.CEREBRAS, EngineType.CLOUDFLARE_WORKERS_AI -> VisionReadResult.Unavailable(
                     "O motor ${engine.displayName} não suporta leitura visual de capturas neste modo."
                 )
             }

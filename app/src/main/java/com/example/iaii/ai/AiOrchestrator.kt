@@ -150,17 +150,26 @@ class AiOrchestrator(
             currentCoroutineContext().ensureActive()
             val config = candidate.config.copy(selectedModel = candidate.modelId)
             val provider = engineRegistry.providerFor(config.type)
-            val apiKey = if (config.type.requiresUserKey) engineRegistry.getApiKey(config.id) else ""
+            val apiKey = engineRegistry.getApiKey(config.id)
 
             if (config.type.requiresUserKey && apiKey.isBlank()) {
                 attempts.add("${config.displayName}: sem chave")
                 continue
             }
+            if (config.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI &&
+                com.example.iaii.engines.CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(config.baseUrl) == null
+            ) {
+                attempts.add("${config.displayName}: URL do Worker não configurado")
+                continue
+            }
 
-            var result = if (provider is com.example.iaii.engines.GeminiDirectEngine && onReplyChunk != null) {
-                provider.completeStreaming(config, apiKey, systemPrompt, userPrompt, onReplyChunk)
-            } else {
-                provider.complete(config, apiKey, systemPrompt, userPrompt)
+            var result = when {
+                provider is com.example.iaii.engines.GeminiDirectEngine && onReplyChunk != null ->
+                    provider.completeStreaming(config, apiKey, systemPrompt, userPrompt, onReplyChunk)
+                provider is com.example.iaii.engines.CloudflareWorkerEngine && onReplyChunk != null ->
+                    provider.completeStreaming(config, apiKey, systemPrompt, userPrompt, onReplyChunk)
+                else ->
+                    provider.complete(config, apiKey, systemPrompt, userPrompt)
             }
             // Retry único apenas para falha transitória de rede/timeout (nunca para quota ou chave inválida)
             if (result is EngineCompletionResult.Failure &&
@@ -289,9 +298,14 @@ class AiOrchestrator(
         val config = engineRegistry.getAllConfigs().firstOrNull { it.id == engineId }
             ?: return EngineTestResult(false, "Motor não encontrado.", 0L)
         val provider = engineRegistry.providerFor(config.type)
-        val apiKey = if (config.type.requiresUserKey) engineRegistry.getApiKey(engineId) else ""
-        if (apiKey.isBlank()) {
+        val apiKey = engineRegistry.getApiKey(engineId)
+        if (config.type.requiresUserKey && apiKey.isBlank()) {
             return EngineTestResult(false, "Introduza e guarde a API Key antes de consultar modelos.", 0L)
+        }
+        if (config.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI &&
+            com.example.iaii.engines.CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(config.baseUrl) == null
+        ) {
+            return EngineTestResult(false, "Configure primeiro o URL HTTPS do Cloudflare Worker.", 0L)
         }
 
         val start = System.currentTimeMillis()
@@ -327,7 +341,11 @@ class AiOrchestrator(
         val fallbackTest = provider.testConnection(config, apiKey)
         engineRegistry.updateConfig(
             config.copy(
-                lastStatus = if (fallbackTest.success) "Operacional" else "Falha no catálogo",
+                lastStatus = if (fallbackTest.success) {
+                    if (config.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI) "Ligado" else "Operacional"
+                } else {
+                    fallbackTest.message.substringBefore(":").take(32).ifBlank { "Falha no catálogo" }
+                },
                 lastLatencyMs = fallbackTest.latencyMs,
                 lastCheckedMs = System.currentTimeMillis()
             )
@@ -442,7 +460,14 @@ class AiOrchestrator(
         autoFallback: Boolean,
         nowMs: Long
     ): List<RoutingCandidate> {
-        val enabled = configs.filter { it.enabled && (!it.type.requiresUserKey || it.hasApiKey) }
+        val enabled = configs.filter { cfg ->
+            if (!cfg.enabled) return@filter false
+            if (cfg.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI) {
+                com.example.iaii.engines.CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(cfg.baseUrl) != null
+            } else {
+                !cfg.type.requiresUserKey || cfg.hasApiKey
+            }
+        }
         val result = mutableListOf<RoutingCandidate>()
 
         fun appendEngineCandidates(cfg: EngineConfig, includePrimaryFirst: Boolean) {

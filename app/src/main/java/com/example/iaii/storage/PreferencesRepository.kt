@@ -40,7 +40,9 @@ data class UserSettings(
     val preferredMusicSource: String = "auto",
     val maxRecoveryRetries: Int = 3,
     val voiceNeuralModelId: String = "vits-piper-pt_PT-tugao-medium",
-    val voiceSupertonicSpeakerId: Int = 5
+    val voiceSupertonicSpeakerId: Int = 5,
+    val cloudflareWorkerUrl: String = "",
+    val cloudflareConnectionStatus: String = "Desligado"
 )
 
 class PreferencesRepository(context: Context) {
@@ -88,7 +90,9 @@ class PreferencesRepository(context: Context) {
             maxRecoveryRetries = prefs.getInt(KEY_MAX_RECOVERY_RETRIES, 3).coerceIn(1, 5),
             voiceNeuralModelId = prefs.getString(KEY_VOICE_NEURAL_MODEL_ID, "vits-piper-pt_PT-tugao-medium")
                 ?: "vits-piper-pt_PT-tugao-medium",
-            voiceSupertonicSpeakerId = prefs.getInt(KEY_VOICE_SUPERTONIC_SPEAKER_ID, 5).coerceIn(5, 9)
+            voiceSupertonicSpeakerId = prefs.getInt(KEY_VOICE_SUPERTONIC_SPEAKER_ID, 5).coerceIn(5, 9),
+            cloudflareWorkerUrl = prefs.getString(KEY_CLOUDFLARE_WORKER_URL, "") ?: "",
+            cloudflareConnectionStatus = prefs.getString(KEY_CLOUDFLARE_CONN_STATUS, "Desligado") ?: "Desligado"
         )
     }
 
@@ -128,6 +132,8 @@ class PreferencesRepository(context: Context) {
             .putInt(KEY_MAX_RECOVERY_RETRIES, updated.maxRecoveryRetries.coerceIn(1, 5))
             .putString(KEY_VOICE_NEURAL_MODEL_ID, updated.voiceNeuralModelId)
             .putInt(KEY_VOICE_SUPERTONIC_SPEAKER_ID, updated.voiceSupertonicSpeakerId.coerceIn(5, 9))
+            .putString(KEY_CLOUDFLARE_WORKER_URL, updated.cloudflareWorkerUrl.trim())
+            .putString(KEY_CLOUDFLARE_CONN_STATUS, updated.cloudflareConnectionStatus.trim().ifBlank { "Desligado" })
             .apply()
         _settings.value = updated
     }
@@ -140,8 +146,58 @@ class PreferencesRepository(context: Context) {
         _settings.value = _settings.value.copy(floatingX = x, floatingY = y)
     }
 
+    private fun normalizeCorrectionKey(raw: String): String =
+        raw.trim()
+            .lowercase()
+            .replace(Regex("""[.,!?;:]+$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+    fun saveCommandCorrection(rawTrigger: String, normalizedTarget: String): Boolean {
+        val cleanKey = com.example.iaii.navigation.NavigationMemoryManager
+            .sanitizeText(normalizeCorrectionKey(rawTrigger)).take(80)
+        val cleanTarget = com.example.iaii.navigation.NavigationMemoryManager
+            .sanitizeText(normalizedTarget).take(120)
+        if (cleanKey.isBlank() || cleanTarget.isBlank()) return false
+        if (cleanKey.contains("[REDACTADO]") || cleanTarget.contains("[REDACTADO]")) return false
+        val current = getAllCommandCorrections().toMutableMap()
+        if (current.size >= MAX_CORRECTIONS && cleanKey !in current) {
+            current.remove(current.keys.first())
+        }
+        current[cleanKey] = cleanTarget
+        val json = org.json.JSONObject()
+        current.forEach { (k, v) -> json.put(k, v) }
+        return prefs.edit().putString(KEY_COMMAND_CORRECTIONS, json.toString()).commit()
+    }
+
+    fun getAllCommandCorrections(): Map<String, String> {
+        val raw = prefs.getString(KEY_COMMAND_CORRECTIONS, "") ?: ""
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = org.json.JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) put(k, v)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun resolveCommandCorrection(rawText: String): String? {
+        val key = normalizeCorrectionKey(rawText)
+        return getAllCommandCorrections()[key]
+    }
+
+    fun clearCommandCorrections(): Boolean {
+        return prefs.edit().remove(KEY_COMMAND_CORRECTIONS).commit()
+    }
+
     companion object {
         private const val PREFS_NAME = "iaii_preferences"
+        private const val MAX_CORRECTIONS = 80
         private const val KEY_AUTO_ENGINE = "auto_engine"
         private const val KEY_AUTO_FALLBACK = "auto_fallback"
         private const val KEY_MANUAL_ENGINE = "manual_engine_id"
@@ -175,5 +231,8 @@ class PreferencesRepository(context: Context) {
         private const val KEY_MAX_RECOVERY_RETRIES = "max_recovery_retries"
         private const val KEY_VOICE_NEURAL_MODEL_ID = "voice_neural_model_id"
         private const val KEY_VOICE_SUPERTONIC_SPEAKER_ID = "voice_supertonic_speaker_id"
+        private const val KEY_CLOUDFLARE_WORKER_URL = "cloudflare_worker_url"
+        private const val KEY_CLOUDFLARE_CONN_STATUS = "cloudflare_conn_status"
+        private const val KEY_COMMAND_CORRECTIONS = "command_corrections_json"
     }
 }

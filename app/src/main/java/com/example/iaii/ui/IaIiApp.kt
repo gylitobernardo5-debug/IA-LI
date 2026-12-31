@@ -34,6 +34,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -45,6 +48,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.iaii.AppDestination
 import com.example.iaii.MainViewModel
+import com.example.iaii.engines.CloudflareWorkerEngine
+import com.example.iaii.engines.EngineType
 
 private data class NavTab(
     val destination: AppDestination,
@@ -109,7 +114,36 @@ fun IaIiApp(
     val isVoiceSpeaking by viewModel.isVoiceSpeaking.collectAsStateWithLifecycle()
     val showVoiceMotorSheet by viewModel.showVoiceMotorSheet.collectAsStateWithLifecycle()
 
-    val hasRealEngineConfigured = engines.any { it.enabled && it.hasApiKey }
+    var correctionRefreshTick by remember { mutableIntStateOf(0) }
+    val commandCorrectionCount = remember(correctionRefreshTick, destination) {
+        viewModel.getCommandCorrectionCount()
+    }
+    val hasRealEngineConfigured = engines.any { eng ->
+        eng.enabled && (
+            eng.hasApiKey ||
+                (eng.type == EngineType.CLOUDFLARE_WORKERS_AI &&
+                    CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(eng.baseUrl) != null)
+            )
+    }
+    val activeEngineBadge = assistantUi.activeEngineLabel.ifBlank {
+        val chosen = if (!settings.autoSelectEngine && settings.manualEngineId.isNotBlank()) {
+            engines.firstOrNull { it.id == settings.manualEngineId && it.enabled }
+        } else {
+            engines.firstOrNull {
+                it.enabled && (
+                    it.hasApiKey ||
+                        (it.type == EngineType.CLOUDFLARE_WORKERS_AI &&
+                            CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(it.baseUrl) != null)
+                    )
+            }
+        }
+        chosen?.displayName ?: "Nenhum configurado"
+    }
+    val cloudflareStatusLabel = engines
+        .firstOrNull { it.type == EngineType.CLOUDFLARE_WORKERS_AI }
+        ?.lastStatus
+        ?.takeIf { it.isNotBlank() }
+        ?: settings.cloudflareConnectionStatus
 
     if (destination != AppDestination.ASSISTANT) {
         BackHandler {
@@ -271,6 +305,8 @@ fun IaIiApp(
                             onResumeTask = viewModel::resumeCurrentTask,
                             onOpenVoiceMotor = viewModel::openVoiceMotor,
                             onCancelMission = viewModel::cancelMission,
+                            activeEngineBadge = activeEngineBadge,
+                            cloudflareStatus = cloudflareStatusLabel,
                             modifier = contentModifier
                         )
                         AppDestination.PROMPT -> CustomPromptScreen(
@@ -304,6 +340,8 @@ fun IaIiApp(
                             onAddCustomEngine = viewModel::addCustomEngine,
                             onDeleteCustomEngine = viewModel::deleteCustomEngine,
                             onDismissFeedback = viewModel::clearEngineFeedback,
+                            onSaveBaseUrl = viewModel::saveEngineBaseUrl,
+                            onTestCloudflare = viewModel::testCloudflareConnection,
                             attemptHistory = aiAttemptHistory,
                             modifier = contentModifier
                         )
@@ -366,6 +404,11 @@ fun IaIiApp(
                             onSetPreferredMusicSource = viewModel::setPreferredMusicSource,
                             failureMemories = failureMemories,
                             onClearFailureMemory = viewModel::clearFailureMemory,
+                            commandCorrectionCount = commandCorrectionCount,
+                            onClearCommandCorrections = {
+                                viewModel.clearCommandCorrections()
+                                correctionRefreshTick++
+                            },
                             onOpenVoiceMotor = viewModel::openVoiceMotor,
                             modifier = contentModifier
                         )

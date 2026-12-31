@@ -366,11 +366,105 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun saveEngineBaseUrl(config: EngineConfig, rawUrl: String) {
+        viewModelScope.launch {
+            val cleaned = rawUrl.trim().trimEnd('/')
+            if (cleaned.isNotEmpty() &&
+                config.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI &&
+                com.example.iaii.engines.CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(cleaned) == null
+            ) {
+                _engineFeedback.value = "URL inválido para Cloudflare Worker. Use um endereço HTTPS público válido (ex.: https://meu-worker.workers.dev)."
+                return@launch
+            }
+            val nextStatus = if (cleaned.isBlank()) "Desligado" else "Configurado (não testado)"
+            container.engineRegistry.updateConfig(
+                config.copy(baseUrl = cleaned, lastStatus = nextStatus, cooldownUntilMs = 0L)
+            )
+            if (config.type == com.example.iaii.engines.EngineType.CLOUDFLARE_WORKERS_AI) {
+                container.preferencesRepository.update {
+                    it.copy(
+                        cloudflareWorkerUrl = cleaned,
+                        cloudflareConnectionStatus = if (cleaned.isBlank()) "Desligado" else "Não testado"
+                    )
+                }
+            }
+            _engineFeedback.value = if (cleaned.isBlank()) {
+                "URL do ${config.displayName} limpo (Desligado)."
+            } else {
+                "URL guardado para ${config.displayName}. Carrega em Testar ligação."
+            }
+            refreshDiagnostics()
+        }
+    }
+
+    fun testCloudflareConnection(engineId: String) {
+        if (_testingEngineId.value == engineId) return
+        viewModelScope.launch {
+            _testingEngineId.value = engineId
+            val cfg = engines.value.firstOrNull { it.id == engineId }
+            if (cfg == null) {
+                _testingEngineId.value = null
+                return@launch
+            }
+            val provider = container.engineRegistry.providerFor(cfg.type)
+            val optionalToken = container.engineRegistry.getApiKey(engineId)
+            val testRes = provider.testConnection(cfg, optionalToken)
+            val statusLabel = when {
+                testRes.success -> "Ligado"
+                testRes.message.startsWith("Erro de autenticação") -> "Erro de autenticação"
+                testRes.message.startsWith("Limite atingido") -> "Limite atingido"
+                testRes.message.startsWith("Desligado") -> "Desligado"
+                else -> "Serviço indisponível"
+            }
+            container.engineRegistry.updateConfig(
+                cfg.copy(
+                    lastStatus = statusLabel,
+                    lastLatencyMs = testRes.latencyMs,
+                    lastCheckedMs = System.currentTimeMillis()
+                )
+            )
+            container.preferencesRepository.update {
+                it.copy(
+                    cloudflareWorkerUrl = cfg.baseUrl,
+                    cloudflareConnectionStatus = statusLabel
+                )
+            }
+            if (testRes.success && testRes.discoveredModels.isNotEmpty()) {
+                container.aiOrchestrator.refreshCatalog(engineId)
+            }
+            _engineFeedback.value = testRes.message
+            _testingEngineId.value = null
+            refreshDiagnostics()
+        }
+    }
+
+    fun getCommandCorrectionCount(): Int = container.preferencesRepository.getAllCommandCorrections().size
+
+    fun clearCommandCorrections(): Boolean {
+        val cleared = container.preferencesRepository.clearCommandCorrections()
+        _engineFeedback.value = if (cleared) {
+            "Memória de correções de comandos apagada."
+        } else {
+            "Não foi possível apagar a memória de correções."
+        }
+        return cleared
+    }
+
     fun refreshEngineCatalog(engineId: String) {
         if (_testingEngineId.value == engineId) return
         viewModelScope.launch {
             _testingEngineId.value = engineId
             val result: EngineTestResult = container.aiOrchestrator.refreshCatalog(engineId)
+            if (engineId == com.example.iaii.engines.CloudflareWorkerEngine.ENGINE_ID) {
+                val statusLabel = when {
+                    result.success -> "Ligado"
+                    result.message.startsWith("Erro de autenticação") -> "Erro de autenticação"
+                    result.message.startsWith("Limite atingido") -> "Limite atingido"
+                    result.message.contains("URL") -> "Desligado"
+                    else -> "Serviço indisponível"
+                }
+                container.preferencesRepository.update { it.copy(cloudflareConnectionStatus = statusLabel) }
+            }
             _engineFeedback.value = result.message
             _testingEngineId.value = null
             refreshDiagnostics()

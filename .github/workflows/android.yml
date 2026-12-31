@@ -150,7 +150,13 @@ jobs:
           grep -q 'armeabi-v7a' app/build.gradle.kts
           grep -q 'vits-piper-pt_PT-tugao-medium' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
           grep -q 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11' app/src/main/java/com/example/iaii/voice/VoiceModelCatalog.kt
-          echo "OK: Wrapper, manifest, ARMv7 filters, Tugao and Supertonic 3 verified."
+          test -f app/src/main/java/com/example/iaii/engines/CloudflareWorkerEngine.kt
+          test -f cloudflare-worker/src/index.js
+          if grep -rnE '(CLOUDFLARE_API_TOKEN[[:space:]]*[:=][[:space:]]*["'\''][^"'\'']{16,}|cf_[A-Za-z0-9_-]{20,})' app/src/ .github/workflows/; then
+            echo "::error::Possível token Cloudflare detectado no código Android ou workflow!"
+            exit 1
+          fi
+          echo "OK: Wrapper, manifest, ARMv7 filters, Tugao, Supertonic 3, Cloudflare proxy e verificação de segredos."
 
       - name: Build Debug APK
         shell: bash

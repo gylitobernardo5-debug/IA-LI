@@ -86,6 +86,8 @@ fun AssistantScreen(
     onResumeTask: () -> Unit = {},
     onOpenVoiceMotor: () -> Unit = {},
     onCancelMission: (String) -> Unit = {},
+    activeEngineBadge: String = "",
+    cloudflareStatus: String = "Desligado",
     modifier: Modifier = Modifier
 ) {
     var typedCommand by remember { mutableStateOf("") }
@@ -481,6 +483,51 @@ fun AssistantScreen(
                         checked = autonomousMode,
                         onCheckedChange = onAutonomousModeChanged,
                         modifier = Modifier.testTag("assistant_autonomous_switch")
+                    )
+                }
+            }
+        }
+
+        item {
+            Surface(
+                onClick = onOpenEngines,
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("assistant_engine_cloudflare_strip")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val engineText = activeEngineBadge.ifBlank {
+                        uiState.activeEngineLabel.ifBlank { "Auto" }
+                    }
+                    Text(
+                        text = "IA ativa: $engineText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val cfColor = when (cloudflareStatus) {
+                        "Ligado" -> MaterialTheme.colorScheme.primary
+                        "Erro de autenticação", "Limite atingido", "Serviço indisponível" ->
+                            MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text(
+                        text = "Cloudflare: $cloudflareStatus",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cfColor,
+                        maxLines = 1
                     )
                 }
             }

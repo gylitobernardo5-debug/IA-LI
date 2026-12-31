@@ -48,6 +48,15 @@ sealed interface ResolvedIntent {
     data object DelegateToAi : ResolvedIntent
 }
 
+enum class IntentKind(val labelPt: String) {
+    VOICE_COMMAND("Comando de voz"),
+    QUESTION("Pergunta"),
+    CHAT("Conversa normal"),
+    SEARCH("Pedido de pesquisa"),
+    ANDROID_ACTION("Ação no Android"),
+    NEEDS_CONFIRMATION("Necessita de confirmação")
+}
+
 sealed interface ChoiceResolution {
     data class Selected(val option: ChoiceOption) : ChoiceResolution
     data object RejectNone : ChoiceResolution
@@ -135,7 +144,7 @@ object IntentUnderstanding {
     )
 
     private val installVerbs = listOf("baixa", "baixar", "descarrega", "descarregar", "instala", "instalar", "download", "obtem", "obter")
-    private val openVerbs = listOf("abre", "abrir", "entra", "entrar", "vai", "ir", "lanca", "lancar", "inicia", "iniciar")
+    private val openVerbs = listOf("abre", "abrir", "entra", "entrar", "vai", "ir", "lanca", "lancar", "inicia", "iniciar", "mete", "coloca", "poe", "bota", "puxa", "larga")
     private val searchVerbs = listOf("pesquisa", "pesquisar", "procura", "procurar", "busca", "buscar", "encontra", "encontrar", "mete", "coloca", "poe", "toca", "mostra")
     private val openFirstRegex = Regex(
         """\b(?:e\s+)?(?:clica|clicar|abre|abrir|toca|tocar|reproduz|reproduzir|entra|entrar|escolhe|escolher|seleciona|selecionar)\s+(?:no|na|em)?\s*(?:o|a)?\s*(?:primeiro|1\.?º|1o)\s*(?:resultado|video|short|shorts|opcao|item)?\b""",
@@ -176,6 +185,58 @@ object IntentUnderstanding {
             norm = regex.replace(norm, replacement)
         }
         return norm.replace(Regex("\\s+"), " ").trim()
+    }
+
+    fun classifyIntent(rawCommand: String, context: ConversationContext = ConversationContext()): IntentKind {
+        val intent = understand(rawCommand, context)
+        val norm = normalizeWithPhonetics(stripWakeName(rawCommand).ifBlank { rawCommand })
+        val sensitiveActionRegex = Regex("""\b(apaga|apagar|elimina|eliminar|deleta|deletar|remove|remover|desinstala|desinstalar|paga|pagar|compra|comprar|transfere|transferir|formata|formatar|resetar|repor)\b""")
+        val greetingSmallTalkRegex = Regex("""^(ola|oi|bom dia|boa tarde|boa noite|tudo bem|como estas|como vais|beleza|fixe)(\s+(gg|ia gg|tudo bem|como estas|como vais))?$""")
+        if (sensitiveActionRegex.containsMatchIn(norm)) {
+            return IntentKind.NEEDS_CONFIRMATION
+        }
+        return when (intent) {
+            is ResolvedIntent.SettingsUninstallApp -> IntentKind.NEEDS_CONFIRMATION
+            is ResolvedIntent.PlayStoreInstall -> if (intent.autoSelectFirst) IntentKind.ANDROID_ACTION else IntentKind.SEARCH
+            is ResolvedIntent.OpenApp,
+            is ResolvedIntent.SystemSettingToggle,
+            is ResolvedIntent.FacebookLikeVisible,
+            is ResolvedIntent.ContinuousVideo,
+            is ResolvedIntent.ConverseWithAiApp,
+            is ResolvedIntent.MediaControl,
+            is ResolvedIntent.VolumeControl,
+            ResolvedIntent.RepeatLastAction,
+            ResolvedIntent.GoBackContext,
+            ResolvedIntent.EmergencyStop,
+            ResolvedIntent.CancelInstallOrTask,
+            ResolvedIntent.PauseTask,
+            ResolvedIntent.ResumeTask,
+            ResolvedIntent.InterruptSpeech,
+            ResolvedIntent.StopListening -> IntentKind.ANDROID_ACTION
+            is ResolvedIntent.SearchInApp,
+            is ResolvedIntent.SearchLocalFiles -> IntentKind.SEARCH
+            is ResolvedIntent.SmallTalkOrQuestion -> {
+                if (greetingSmallTalkRegex.matches(norm.trim())) {
+                    IntentKind.CHAT
+                } else if (rawCommand.contains("?") || informationalQuestionRegex.containsMatchIn(norm) ||
+                    norm.startsWith("como ") || norm.startsWith("qual ") || norm.startsWith("o que ")
+                ) {
+                    IntentKind.QUESTION
+                } else {
+                    IntentKind.CHAT
+                }
+            }
+            is ResolvedIntent.PlayMusicSmart -> IntentKind.VOICE_COMMAND
+            ResolvedIntent.AskMusicArtist -> IntentKind.CHAT
+            is ResolvedIntent.AmbiguousApp -> IntentKind.NEEDS_CONFIRMATION
+            ResolvedIntent.DelegateToAi -> when {
+                greetingSmallTalkRegex.matches(norm.trim()) -> IntentKind.CHAT
+                rawCommand.contains("?") || informationalQuestionRegex.containsMatchIn(norm) ||
+                    norm.startsWith("como ") || norm.startsWith("qual ") || norm.startsWith("o que ") ||
+                    norm.startsWith("compara ") || norm.startsWith("verifica ") -> IntentKind.QUESTION
+                else -> IntentKind.CHAT
+            }
+        }
     }
 
     fun understand(rawCommand: String, context: ConversationContext = ConversationContext()): ResolvedIntent {
@@ -717,8 +778,24 @@ object IntentUnderstanding {
     private fun extractSimpleOpenApp(norm: String): String? {
         val hasOpenVerb = openVerbs.any { containsWord(norm, it) }
         if (!hasOpenVerb) return null
-        if (installVerbs.any { containsWord(norm, it) } || searchVerbs.any { containsWord(norm, it) }) return null
+        if (installVerbs.any { containsWord(norm, it) }) return null
         val matched = knownAppAliases.firstOrNull { (alias, _) -> norm.contains(alias) } ?: return null
+        val informalOnly = setOf("mete", "coloca", "poe", "bota", "puxa", "larga")
+        val hasStrictOpenVerb = listOf("abre", "abrir", "entra", "entrar", "vai", "ir", "lanca", "lancar", "inicia", "iniciar")
+            .any { containsWord(norm, it) }
+        // Para verbos informais ("mete o WhatsApp", "põe o YouTube"), evita confundir com "mete música no YouTube".
+        if (!hasStrictOpenVerb && informalOnly.any { containsWord(norm, it) }) {
+            val remainder = norm
+                .replace(Regex("""\b(${informalOnly.joinToString("|")}|o|a|os|as|no|na|um|uma|por\s+favor|agora|ja|ai|aí)\b"""), "")
+                .replace(matched.first, "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (remainder.isNotBlank()) return null
+        } else if (listOf("pesquisa", "pesquisar", "procura", "procurar", "busca", "buscar", "encontra", "encontrar", "toca", "mostra")
+                .any { containsWord(norm, it) }
+        ) {
+            return null
+        }
         return matched.second
     }
 
@@ -1033,12 +1110,17 @@ object IntentUnderstanding {
 
     private fun extractFindAppCategory(norm: String): String? {
         val hasFind = containsWord(norm, "encontra") || containsWord(norm, "procura") ||
-            containsWord(norm, "busca") || containsWord(norm, "recomenda")
-        val mentionsApp = norm.contains("aplicacao") || norm.contains("app") || norm.contains("aplicativo") || norm.contains("jogo")
+            containsWord(norm, "busca") || containsWord(norm, "recomenda") ||
+            containsWord(norm, "sugere") || containsWord(norm, "indica")
+        val mentionsApp = norm.contains("aplicacao") || norm.contains("app") ||
+            norm.contains("aplicativo") || norm.contains("jogo") || norm.contains("ferramenta")
         if (!hasFind || !mentionsApp) return null
-        val regex = Regex("""(?:para|de)\s+([a-z0-9\s]{3,40})$""")
-        val m = regex.find(norm) ?: return null
-        val purpose = m.groupValues[1].trim()
+        val regex = Regex("""(?:para|de|que)\s+([a-z0-9\s]{3,50})$""")
+        val m = regex.find(norm.trim().trim('.', '!', '?', ',')) ?: return null
+        val purpose = m.groupValues[1]
+            .replace(Regex("""\b(por favor|no telemovel|no telefone|no android|aqui|agora)\b"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
         return if (purpose.isNotBlank() && !purpose.contains("play store")) purpose else null
     }
 

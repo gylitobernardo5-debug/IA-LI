@@ -1,0 +1,16 @@
+name = "ia-gg-cloudflare-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Apenas defaults não-sensíveis. O modelo é consultado dinamicamente em GET /models
+# e escolhido no aplicativo sem reconstruir o APK.
+DEFAULT_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+MAX_REQUESTS_PER_MINUTE = "30"
+MAX_BODY_BYTES = "65536"
+
+# SEGREDOS OBRIGATÓRIOS (NUNCA colocar no repositório, no APK ou no código Android):
+# Configurar através do Cloudflare CLI no seu computador ou painel Cloudflare:
+#   wrangler secret put CLOUDFLARE_ACCOUNT_ID
+#   wrangler secret put CLOUDFLARE_API_TOKEN      # Permissões mínimas: Account -> Workers AI -> Read/Write
+#   wrangler secret put WORKER_CLIENT_TOKEN       # Opcional: token partilhado com o APK para limitar acesso ao Worker

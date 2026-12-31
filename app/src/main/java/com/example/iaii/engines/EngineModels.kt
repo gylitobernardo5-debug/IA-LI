@@ -41,6 +41,12 @@ enum class EngineType(
         defaultBaseUrl = "https://api.example.com/v1",
         defaultModel = "",
         requiresUserKey = true
+    ),
+    CLOUDFLARE_WORKERS_AI(
+        labelPt = "Cloudflare Workers AI",
+        defaultBaseUrl = "",
+        defaultModel = "",
+        requiresUserKey = false
     )
 }
 

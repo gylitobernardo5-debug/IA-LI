@@ -42,7 +42,9 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.iaii.BatchModelTestProgress
 import com.example.iaii.ai.AiAttemptRecord
+import com.example.iaii.engines.CloudflareWorkerEngine
 import com.example.iaii.engines.EngineConfig
+import com.example.iaii.engines.EngineType
 import com.example.iaii.engines.ModelCatalogItem
 import com.example.iaii.engines.ModelHealthStatus
 import com.example.iaii.storage.UserSettings
@@ -70,6 +72,8 @@ fun EnginesScreen(
     onAddCustomEngine: (String, String, String, String) -> Unit,
     onDeleteCustomEngine: (String) -> Unit,
     onDismissFeedback: () -> Unit,
+    onSaveBaseUrl: (EngineConfig, String) -> Unit = { _, _ -> },
+    onTestCloudflare: (String) -> Unit = {},
     attemptHistory: List<AiAttemptRecord> = emptyList(),
     modifier: Modifier = Modifier
 ) {
@@ -178,6 +182,8 @@ fun EnginesScreen(
                 onCancelBatchTest = onCancelBatchTest,
                 onTestSingleModel = { modelId -> onTestSingleModel(engine.id, modelId) },
                 onSelectModel = { modelId -> onSelectModel(engine.id, modelId) },
+                onSaveBaseUrl = { url -> onSaveBaseUrl(engine, url) },
+                onTestCloudflare = { onTestCloudflare(engine.id) },
                 onDeleteCustom = if (engine.id.startsWith("custom_")) {
                     { onDeleteCustomEngine(engine.id) }
                 } else {
@@ -320,12 +326,19 @@ private fun EngineCard(
     onCancelBatchTest: () -> Unit,
     onTestSingleModel: (String) -> Unit,
     onSelectModel: (String) -> Unit,
+    onSaveBaseUrl: (String) -> Unit = {},
+    onTestCloudflare: () -> Unit = {},
     onDeleteCustom: (() -> Unit)?
 ) {
+    val isCloudflare = engine.type == EngineType.CLOUDFLARE_WORKERS_AI
     var apiKeyInput by remember(engine.id) { mutableStateOf("") }
+    var baseUrlInput by remember(engine.id, engine.baseUrl) { mutableStateOf(engine.baseUrl) }
     var modelInput by remember(engine.id, engine.selectedModel) { mutableStateOf(engine.selectedModel) }
     var showKey by remember { mutableStateOf(false) }
     var catalogExpanded by remember(engine.id) { mutableStateOf(false) }
+    val hasValidCloudflareUrl = isCloudflare &&
+        CloudflareWorkerEngine.normalizeAndValidateWorkerUrl(engine.baseUrl) != null
+    val canQueryEngine = if (isCloudflare) hasValidCloudflareUrl else engine.hasApiKey
 
     SectionCard {
         Row(
@@ -344,9 +357,14 @@ private fun EngineCard(
                     text = "${engine.lastStatus}$latencyLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = when {
-                        engine.lastStatus == "Operacional" || engine.lastStatus.contains("funcional") ->
+                        engine.lastStatus == "Ligado" ||
+                            engine.lastStatus == "Operacional" ||
+                            engine.lastStatus.contains("funcional") ->
                             MaterialTheme.colorScheme.primary
-                        engine.lastStatus.startsWith("Erro") || engine.lastStatus.startsWith("Falha") ->
+                        engine.lastStatus.startsWith("Erro") ||
+                            engine.lastStatus.startsWith("Falha") ||
+                            engine.lastStatus == "Limite atingido" ||
+                            engine.lastStatus == "Serviço indisponível" ->
                             MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
@@ -368,9 +386,57 @@ private fun EngineCard(
             )
         }
 
+        if (isCloudflare) {
+            Text(
+                text = "O API Token da Cloudflare fica guardado apenas como segredo no Cloudflare Worker (nunca no APK). Usa apenas o URL HTTPS do teu Worker abaixo.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = baseUrlInput,
+                    onValueChange = { baseUrlInput = it },
+                    label = { Text("URL do Cloudflare Worker (HTTPS)") },
+                    placeholder = { Text("https://ia-gg-worker.exemplo.workers.dev") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("cloudflare_worker_url_input")
+                )
+                OutlinedButton(
+                    onClick = { onSaveBaseUrl(baseUrlInput) },
+                    modifier = Modifier
+                        .height(52.dp)
+                        .testTag("cloudflare_save_url_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Guardar URL")
+                }
+            }
+            OutlinedButton(
+                onClick = onTestCloudflare,
+                enabled = !isRefreshing && hasValidCloudflareUrl,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("cloudflare_test_connection_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isRefreshing) "A testar ligação..." else "Testar ligação Cloudflare")
+            }
+        }
+
         if (engine.hasApiKey) {
             Text(
-                text = "Chave guardada: ${engine.maskedKey}",
+                text = if (isCloudflare) {
+                    "Token de cliente do Worker guardado: ${engine.maskedKey}"
+                } else {
+                    "Chave guardada: ${engine.maskedKey}"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -384,7 +450,16 @@ private fun EngineCard(
             OutlinedTextField(
                 value = apiKeyInput,
                 onValueChange = { apiKeyInput = it },
-                label = { Text(if (engine.hasApiKey) "Substituir API Key" else "API Key") },
+                label = {
+                    Text(
+                        when {
+                            isCloudflare && engine.hasApiKey -> "Substituir token cliente (opcional)"
+                            isCloudflare -> "Token cliente do Worker (opcional)"
+                            engine.hasApiKey -> "Substituir API Key"
+                            else -> "API Key"
+                        }
+                    )
+                },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -433,14 +508,14 @@ private fun EngineCard(
                     onRefreshCatalog()
                     catalogExpanded = true
                 },
-                enabled = !isRefreshing && engine.hasApiKey,
+                enabled = !isRefreshing && canQueryEngine,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
                     .testTag("engine_test_${engine.id}"),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text(if (isRefreshing) "A atualizar..." else "Atualizar catálogo")
+                Text(if (isRefreshing) "A atualizar..." else if (isCloudflare) "Atualizar modelos" else "Atualizar catálogo")
             }
             OutlinedButton(
                 onClick = onSelectManual,
@@ -480,7 +555,7 @@ private fun EngineCard(
                     catalogExpanded = true
                     onTestAllModels()
                 },
-                enabled = engine.hasApiKey && !anyBatchRunning && !isRefreshing,
+                enabled = canQueryEngine && !anyBatchRunning && !isRefreshing,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
